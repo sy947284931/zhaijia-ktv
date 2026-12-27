@@ -3,3 +3,5 @@ python-mpv
 requests
 cryptography
 pyinstaller
+qrcode
+pycryptodome

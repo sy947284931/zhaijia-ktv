@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""麦动KTV Windows版 核心协议层。
+"""宅家KTV by沈七（原麦动KTV Windows版）核心协议层。
 
 复刻安卓开源版（ktv668899/maidong-ktv V1.5.10）的三套协议：
   1. 曲库同步：mconn.cherryonline.cn/mls-api（RSA 登录 → cookie → sqlite/sync → gz 曲库）
@@ -26,7 +26,8 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.7"
+# v1.6 自定义版：加 -custom 后缀，避免上游自动更新把自定义功能覆盖掉
+APP_VERSION = "1.5.7-custom"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -1029,6 +1030,18 @@ class MuseDb:
     def song_count(self):
         return self._cached_count(("total",), "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
 
+    def all_song_names(self):
+        """返回 [(id, name)] 全量歌名（v1.6 自定义版：歌单导入匹配建索引用）。"""
+        if not self.open():
+            return []
+        with self._lock:
+            try:
+                return self._conn.execute(
+                    "SELECT id, name FROM songs WHERE deleted_at IS NULL "
+                    "AND name IS NOT NULL AND name<>''").fetchall()
+            except sqlite3.Error:
+                return []
+
     # ── 分页总数（v1.4：界面显示「第 X 页 / 共 Y 页」；v1.5.4：结果缓存，
     # 翻页不再每次重算） ──
     def count_search_songs(self, keyword, language=None):
@@ -1202,6 +1215,29 @@ class MuseDb:
             f"{SONG_SELECT} WHERE s.id=? AND s.deleted_at IS NULL LIMIT 1", (song_id,)
         )
         return rows[0] if rows else None
+
+    def songs_by_filenames(self, filenames):
+        """v1.6 自定义版：按缓存文件名批量反查歌曲（「我的缓存」页签用）。
+
+        返回 {filename: song_dict}；库里没有的文件名不在结果里（调用方自行兜底）。
+        """
+        names = [f for f in (filenames or []) if f]
+        if not names or not self.open():
+            return {}
+        out = {}
+        chunk_size = 400  # SQLite 变量数上限留余量
+        for i in range(0, len(names), chunk_size):
+            chunk = names[i:i + chunk_size]
+            marks = ",".join("?" * len(chunk))
+            rows = self._songs(
+                f"{SONG_SELECT} WHERE s.deleted_at IS NULL AND s.filename IN ({marks})",
+                tuple(chunk),
+            )
+            for song in rows:
+                fn = song.get("filename")
+                if fn:
+                    out[fn] = song
+        return out
 
     # ── 歌手列表（v1.1 新增；v1.5.5 加分类筛选；v1.5.5.1 有效热度排序） ──
     def singers(self, keyword, offset, limit, category="all"):
@@ -1779,6 +1815,9 @@ def check_windows_update(current_version=APP_VERSION, session=None, logger=None)
     status: "update"（info 为更新信息）/ "latest"（已是最新）/
     "error"（连不上或接口异常，info 为大白话原因）。不抛异常。
     """
+    # v1.6 自定义版：不跟随上游自动更新（否则自定义的皮肤/浮层/缓存页会被官方版覆盖）
+    if "custom" in str(current_version).lower():
+        return "latest", None
     try:
         s = session or direct_session()
         r = s.get(

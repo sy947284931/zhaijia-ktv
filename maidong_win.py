@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""麦动KTV Windows版（同云端曲库）。
+"""宅家KTV by沈七（原「麦动KTV Windows版」，同云端曲库）。
 
-基于安卓开源版 ktv668899/maidong-ktv（作者：杨家三郎）协议复刻的 Windows 衍生版。
+基于安卓开源版 ktv668899/maidong-ktv（作者：杨家三郎）及麦动KTV桌面版修改的 Windows 衍生版。
 个人非商用，免费开源，许可全文见 LICENSE.txt / 关于页。
-v1.1：去掉手机遥控、窗口自适应+全屏、播放稳定性调优、歌手列表、已点持久化续播、界面模仿 APK。
+自定义增强：按钮皮肤重做、全屏顶部播放信息浮层、「我的缓存」管理（右键删除等）、
+「歌单导入」（网易云/QQ音乐/酷狗/汽水音乐扫码登录或分享链接导入，多用户歌单管理、曲库匹配点播）。
 """
 import json
 import os
@@ -72,7 +73,7 @@ sys.path.insert(0, _BASE)
 
 import maidong_core as core
 
-APP_TITLE = "麦动KTV macOS版" if _IS_DARWIN else "麦动KTV Windows版"
+APP_TITLE = "宅家KTV by沈七"
 VERSION = MAC_VERSION if _IS_DARWIN else core.APP_VERSION
 
 
@@ -167,6 +168,7 @@ SKINS = {
         "BG": "#0f1117", "PANEL": "#1b1e2b", "SIDE": "#151824", "BORDER": "#2c3049",
         "ACCENT": "#e6b800", "ACCENT_TEXT": "#ffd94d", "TEXT": "#eef0f6", "MUTED": "#9aa1b8",
         "BTN": "#252a3f", "BTN_HOVER": "#323a58", "BTN_BORDER": "#3d4364", "BTN_DISABLED": "#1a1d29",
+        "BTN_GRAD1": "#2c3352", "BTN_GRAD2": "#1e2336", "BTN_TEXT": "#eef0f6",
         "INPUT": "#171a26", "TABLE": "#141724", "TABLE_ALT": "#1a1e2e", "HEAD_BG": "#20243a",
         "PANE": "#12141f", "TAB": "#1c2033", "TAB_TEXT": "#c9cede", "TAB_HOVER": "#262c47",
         "SEL_BG": "#e6b800", "SEL_TEXT": "#14161c", "STATUS_BG": "#151824", "SPLITTER": "#23273e",
@@ -175,6 +177,7 @@ SKINS = {
         "BG": "#eef0f2", "PANEL": "#ffffff", "SIDE": "#f7f8fa", "BORDER": "#d3d7de",
         "ACCENT": "#c8a415", "ACCENT_TEXT": "#8a6d00", "TEXT": "#1c1e24", "MUTED": "#6b7280",
         "BTN": "#e9ebef", "BTN_HOVER": "#dde1e7", "BTN_BORDER": "#c9ced6", "BTN_DISABLED": "#e2e4e8",
+        "BTN_GRAD1": "#fafbfc", "BTN_GRAD2": "#dfe3ea", "BTN_TEXT": "#1c1e24",
         "INPUT": "#ffffff", "TABLE": "#ffffff", "TABLE_ALT": "#f3f4f6", "HEAD_BG": "#e8ebf0",
         "PANE": "#e9ebee", "TAB": "#e4e7ec", "TAB_TEXT": "#4b5563", "TAB_HOVER": "#d5d9e0",
         "SEL_BG": "#e6b800", "SEL_TEXT": "#14161c", "STATUS_BG": "#e2e5ea", "SPLITTER": "#c9ced6",
@@ -183,6 +186,7 @@ SKINS = {
         "BG": "#dfe9dc", "PANEL": "#eef5ea", "SIDE": "#e6f0e1", "BORDER": "#b7cdb2",
         "ACCENT": "#2e7d32", "ACCENT_TEXT": "#1b5e20", "TEXT": "#1d2b1a", "MUTED": "#5d6f59",
         "BTN": "#d3e4cf", "BTN_HOVER": "#c2d8bc", "BTN_BORDER": "#a9c4a2", "BTN_DISABLED": "#cfdcc9",
+        "BTN_GRAD1": "#e3f0de", "BTN_GRAD2": "#c3d8bd", "BTN_TEXT": "#1d2b1a",
         "INPUT": "#f4f9f2", "TABLE": "#f2f8ef", "TABLE_ALT": "#e7f0e2", "HEAD_BG": "#d5e5cf",
         "PANE": "#e2ecdd", "TAB": "#dcead6", "TAB_TEXT": "#3c4f38", "TAB_HOVER": "#cfdfc8",
         "SEL_BG": "#2e7d32", "SEL_TEXT": "#ffffff", "STATUS_BG": "#d8e6d2", "SPLITTER": "#b7cdb2",
@@ -191,6 +195,7 @@ SKINS = {
         "BG": "#0b1424", "PANEL": "#16233d", "SIDE": "#121e33", "BORDER": "#2a3c5e",
         "ACCENT": "#4da3ff", "ACCENT_TEXT": "#7db8ff", "TEXT": "#e8eefc", "MUTED": "#8ba0c4",
         "BTN": "#1c2c4a", "BTN_HOVER": "#27395c", "BTN_BORDER": "#35507e", "BTN_DISABLED": "#152238",
+        "BTN_GRAD1": "#243b63", "BTN_GRAD2": "#16243d", "BTN_TEXT": "#e8eefc",
         "INPUT": "#101c30", "TABLE": "#111c30", "TABLE_ALT": "#16233d", "HEAD_BG": "#1b2c49",
         "PANE": "#0e1930", "TAB": "#18263f", "TAB_TEXT": "#b9c8e4", "TAB_HOVER": "#22345a",
         "SEL_BG": "#4da3ff", "SEL_TEXT": "#0b1424", "STATUS_BG": "#121e33", "SPLITTER": "#2a3c5e",
@@ -203,10 +208,18 @@ _SKIN_QSS_TEMPLATE = (
     "QLabel { color:@TEXT@; background:transparent; }"
     "QFrame#headerBar { background:@PANEL@; border:1px solid @BORDER@; border-radius:10px; }"
     "QFrame#sidePanel { background:@SIDE@; border:1px solid @BORDER@; border-radius:10px; }"
-    "QPushButton { background:@BTN@; color:@TEXT@; border:1px solid @BTN_BORDER@;"
-    " border-radius:9px; padding:6px 14px; font-size:15px; min-height:20px; }"
-    "QPushButton:hover { background:@BTN_HOVER@; border-color:@ACCENT@; }"
-    "QPushButton:pressed { background:@ACCENT@; color:@SEL_TEXT@; font-weight:bold; }"
+    # v1.6 自定义版：按钮重做——渐变底、大圆角、悬停提亮、按下沉、焦点光圈。
+    "QPushButton {"
+    " background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @BTN_GRAD1@, stop:1 @BTN_GRAD2@);"
+    " color:@BTN_TEXT@; border:1px solid @BTN_BORDER@; border-radius:12px;"
+    " padding:7px 16px; font-size:15px; font-weight:600; min-height:22px;"
+    "}"
+    "QPushButton:hover {"
+    " background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @BTN_HOVER@, stop:1 @BTN_GRAD2@);"
+    " border-color:@ACCENT@;"
+    "}"
+    "QPushButton:pressed { background:@ACCENT@; color:@SEL_TEXT@; border-radius:12px; }"
+    "QPushButton:focus { border:2px solid @ACCENT@; }"
     "QPushButton:disabled { background:@BTN_DISABLED@; color:@MUTED@; border-color:@BORDER@; }"
     "QLineEdit, QComboBox, QSpinBox { background:@INPUT@; color:@TEXT@;"
     " border:1px solid @BTN_BORDER@; border-radius:8px; padding:5px 10px; font-size:14px; }"
@@ -242,6 +255,14 @@ _SKIN_QSS_TEMPLATE = (
     "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
     "QRadioButton { font-size:15px; spacing:6px; }"
     "QTextEdit { background:@TABLE@; color:@TEXT@; border:1px solid @BORDER@; border-radius:8px; font-size:14px; }"
+    # v1.6 自定义版：右键菜单 / 弹窗 / 列表项
+    "QDialog { background:@BG@; color:@TEXT@; }"
+    "QMenu { background:@PANEL@; color:@TEXT@; border:1px solid @BORDER@; border-radius:8px; padding:6px; font-size:14px; }"
+    "QMenu::item { padding:7px 24px; border-radius:6px; }"
+    "QMenu::item:selected { background:@ACCENT@; color:@SEL_TEXT@; }"
+    "QMenu::item:disabled { color:@MUTED@; }"
+    "QMenu::separator { height:1px; background:@BORDER@; margin:5px 8px; }"
+    "QListWidget::item { padding:5px 6px; }"
 )
 
 
@@ -251,7 +272,12 @@ def skin_tokens(name):
 
 def skin_stylesheet(name):
     s = _SKIN_QSS_TEMPLATE
-    for k, v in skin_tokens(name).items():
+    tok = dict(SKINS.get(name) or SKINS["深色金"])
+    # v1.6 自定义版：按钮渐变 token 兜底（老自定义皮肤没写也能用）
+    tok.setdefault("BTN_GRAD1", tok.get("BTN", "#252a3f"))
+    tok.setdefault("BTN_GRAD2", tok.get("BTN", "#252a3f"))
+    tok.setdefault("BTN_TEXT", tok.get("TEXT", "#eef0f6"))
+    for k, v in tok.items():
         s = s.replace("@" + k + "@", v)
     return s
 
@@ -1301,13 +1327,19 @@ class Player:
 
 # ─────────────────────── GUI ───────────────────────
 
+import playlist_import as plimport
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QRadioButton, QSlider, QSplitter, QTableWidget, QTableWidgetItem,
-    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QRadioButton, QSlider,
+    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout,
+    QWidget,
 )
+
+# v1.6 自定义版：歌单导入本地库（多用户歌单管理）
+PLAYLIST_DB_PATH = os.path.join(DATA_DIR, "playlists.db")
 
 PAGE_SIZE = 50
 
@@ -1373,7 +1405,7 @@ class DetachedVideoWindow(QWidget):
     def __init__(self, on_close):
         super().__init__()
         self._on_close = on_close
-        self.setWindowTitle("麦动KTV - 播放画面")
+        self.setWindowTitle("宅家KTV by沈七 - 播放画面")
         self.resize(960, 540)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1389,7 +1421,293 @@ class DetachedVideoWindow(QWidget):
         super().closeEvent(event)
 
 
+class FullscreenInfoOverlay(QWidget):
+    """全屏播放时顶部的半透明信息条（v1.6 自定义版）。
+
+    显示「正在播放 / 下一首」以及当前歌词字幕。mpv 的视频画面是原生子窗口，
+    普通 Qt 子控件会被它盖住，所以这里做成跟随主窗口定位的独立无边框小窗：
+    鼠标穿透、不抢焦点，全屏时随控制条一起显示/隐藏。
+    """
+
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowTransparentForInput,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setWindowTitle("宅家KTV by沈七 播放信息")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.card = QWidget(self)
+        self.card.setObjectName("fsInfoCard")
+        self.card.setStyleSheet(
+            "#fsInfoCard { background: rgba(10, 12, 20, 205);"
+            " border: 1px solid rgba(230, 184, 0, 140); border-radius: 16px; }"
+            " QLabel { background: transparent; border: none; }"
+        )
+        outer.addWidget(self.card)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(22, 14, 22, 14)
+        lay.setSpacing(4)
+
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        self.lbl_now = QLabel("▶ 正在播放：—")
+        self.lbl_now.setStyleSheet("font-size:20px;font-weight:bold;color:#ffd94d;")
+        self.lbl_next = QLabel("⏭ 下一首：—")
+        self.lbl_next.setStyleSheet("font-size:15px;color:#c3c9dc;")
+        self.lbl_next.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.lbl_now, 1)
+        row.addWidget(self.lbl_next, 0)
+        lay.addLayout(row)
+
+        self.lbl_lyric = QLabel("")
+        self.lbl_lyric.setStyleSheet("font-size:21px;font-weight:bold;color:#ffffff;")
+        self.lbl_lyric.setAlignment(Qt.AlignCenter)
+        self.lbl_lyric.setWordWrap(True)
+        self.lbl_lyric.setVisible(False)
+        lay.addWidget(self.lbl_lyric)
+
+        self._lyric_txt = ""
+        self._last_geo = None
+        self._dirty_layout = True
+
+    def set_now_next(self, cur, nxt):
+        cur_txt = f"{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "—"
+        nxt_txt = f"{nxt.get('title', '')} - {nxt.get('singer', '')}" if nxt else "—"
+        new_now = f"▶ 正在播放：{cur_txt}"
+        new_next = f"⏭ 下一首：{nxt_txt}"
+        if new_now != self.lbl_now.text() or new_next != self.lbl_next.text():
+            self.lbl_now.setText(new_now)
+            self.lbl_next.setText(new_next)
+            self._dirty_layout = True
+
+    def set_lyric(self, text):
+        text = text or ""
+        if text == self._lyric_txt:
+            return
+        self._lyric_txt = text
+        self.lbl_lyric.setText(text)
+        self.lbl_lyric.setVisible(bool(text))
+        self._dirty_layout = True
+
+    def follow(self, main_win):
+        """跟随主窗口（全屏）定位到顶部居中；几何没变且内容没变时不重排。"""
+        try:
+            g = main_win.geometry()
+        except Exception:
+            return
+        key = (g.x(), g.y(), g.width(), g.height())
+        if key == self._last_geo and not self._dirty_layout:
+            return
+        self._last_geo = key
+        self._dirty_layout = False
+        w = min(1100, max(420, g.width() - 160))
+        self.setFixedWidth(w)
+        self.adjustSize()
+        x = g.x() + (g.width() - self.width()) // 2
+        y = g.y() + 26
+        self.move(x, y)
+
+
+class QRLoginDialog(QDialog):
+    """扫码登录弹窗（v1.6 自定义版）：展示二维码 + 后台轮询扫码状态。"""
+
+    sig_qr_ready = Signal(object)
+    sig_poll = Signal(object)
+    sig_error = Signal(str)
+
+    def __init__(self, session, platform, parent=None):
+        super().__init__(parent)
+        self._session = session
+        self._platform = platform
+        self._state = None
+        self._busy = False
+        self._closed = False
+        self._started = False
+        self.account = None
+        self.setWindowTitle(f"扫码登录 · {plimport.PLATFORM_NAMES.get(platform, platform)}")
+        self.setModal(True)
+        self.setFixedWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 16, 22, 16)
+        lay.setSpacing(10)
+        title = QLabel(f"{plimport.PLATFORM_NAMES.get(platform, platform)} · 扫码登录")
+        title.setStyleSheet("font-size:18px; font-weight:bold;")
+        title.setAlignment(Qt.AlignCenter)
+        lay.addWidget(title)
+        self.lbl_qr = QLabel("正在获取二维码…")
+        self.lbl_qr.setAlignment(Qt.AlignCenter)
+        self.lbl_qr.setFixedSize(330, 330)
+        self.lbl_qr.setStyleSheet(
+            "background:#ffffff; color:#444444; border-radius:12px; font-size:14px;")
+        lay.addWidget(self.lbl_qr, 0, Qt.AlignHCenter)
+        self.lbl_hint = QLabel("")
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.lbl_hint)
+        self.lbl_status = QLabel("")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.lbl_status)
+        row = QHBoxLayout()
+        self.btn_refresh = QPushButton("刷新二维码")
+        self.btn_refresh.setEnabled(False)
+        self.btn_refresh.clicked.connect(self._start_qr)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self.reject)
+        row.addStretch(1)
+        row.addWidget(self.btn_refresh)
+        row.addWidget(self.btn_cancel)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._timer = QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self._poll)
+        self.sig_qr_ready.connect(self._on_qr_ready)
+        self.sig_poll.connect(self._on_poll)
+        self.sig_error.connect(self._on_error)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._started:
+            self._started = True
+            self._start_qr()
+
+    def reject(self):
+        self._stop()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop()
+        super().closeEvent(event)
+
+    def _stop(self):
+        self._closed = True
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+
+    def _start_qr(self):
+        if self._busy:
+            return
+        self._closed = False
+        self._started = True
+        self._timer.stop()
+        self._state = None
+        self._busy = True
+        self.btn_refresh.setEnabled(False)
+        self.lbl_qr.setPixmap(QPixmap())
+        self.lbl_qr.setStyleSheet(
+            "background:#ffffff; color:#444444; border-radius:12px; font-size:14px;")
+        self.lbl_qr.setText("正在获取二维码…")
+        self.lbl_hint.setText("")
+        self.lbl_status.setText("")
+        threading.Thread(target=self._qr_worker, daemon=True).start()
+
+    def _qr_worker(self):
+        try:
+            self.sig_qr_ready.emit(self._session.qr_start())
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] qr_start failed: {type(e).__name__}: {e}")
+            self.sig_error.emit(str(e))
+
+    def _on_qr_ready(self, res):
+        self._busy = False
+        if self._closed or not self.isVisible():
+            return
+        res = res or {}
+        self._state = res.get("state") or {}
+        pm = QPixmap()
+        pm.loadFromData(res.get("png") or b"")
+        if not pm.isNull():
+            # v1.6.1：二维码按整数像素显示（能放下就不缩放；过大用最近邻缩小），
+            # 避免平滑插值把二维码方块糊掉导致手机扫不出来。
+            lw = self.lbl_qr.width() - 8
+            if pm.width() > lw:
+                pm = pm.scaled(lw, lw, Qt.KeepAspectRatio, Qt.FastTransformation)
+            self.lbl_qr.setPixmap(pm)
+            self.lbl_qr.setStyleSheet("background:#ffffff; border-radius:12px;")
+            self.lbl_qr.setText("")
+        else:
+            self.lbl_qr.setText("二维码生成失败，请点「刷新二维码」")
+        self.lbl_hint.setText(res.get("hint") or "请用手机 App 扫码登录")
+        self.lbl_status.setText("等待扫码…")
+        self.btn_refresh.setEnabled(True)
+        self._timer.start()
+
+    def _on_error(self, msg):
+        self._busy = False
+        if self._closed or not self.isVisible():
+            return
+        self._timer.stop()
+        self.lbl_qr.setPixmap(QPixmap())
+        self.lbl_qr.setText("二维码获取失败\n请检查网络后点「刷新二维码」")
+        self.lbl_status.setText(msg or "网络异常，请稍后重试")
+        self.btn_refresh.setEnabled(True)
+
+    def _poll(self):
+        if self._busy or self._state is None:
+            return
+        self._busy = True
+        threading.Thread(target=self._poll_worker, daemon=True).start()
+
+    def _poll_worker(self):
+        try:
+            self.sig_poll.emit(self._session.qr_poll(self._state))
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] qr_poll failed: {type(e).__name__}: {e}")
+            self.sig_poll.emit({"status": "error", "message": str(e)})
+
+    def _on_poll(self, res):
+        self._busy = False
+        if self._closed or not self.isVisible():
+            return
+        res = res or {}
+        status = res.get("status") or "waiting"
+        msg = res.get("message") or ""
+        if status in ("waiting", "scanned"):
+            self.lbl_status.setText(msg or ("已扫码，请在手机上确认登录" if status == "scanned" else "等待扫码…"))
+            return
+        self._timer.stop()
+        log(f"[playlist] qr {self._platform} status={status} msg={msg[:160]}")
+        if status == "confirmed":
+            self.account = res.get("account")
+            self.accept()
+            return
+        if status == "canceled":
+            self.lbl_status.setText(msg or "已取消登录，可点击「刷新二维码」重新扫码")
+            self.btn_refresh.setEnabled(True)
+            return
+        if status == "error":
+            # 平台风控拦截 / 返回码异常：明确提示失败原因，允许刷新重试
+            self.lbl_qr.setPixmap(QPixmap())
+            self.lbl_qr.setText("扫码登录失败\n可点「刷新二维码」重试")
+            self.lbl_status.setText(msg or "登录失败，请稍后重试")
+            self.btn_refresh.setEnabled(True)
+            return
+        self.lbl_qr.setPixmap(QPixmap())
+        self.lbl_qr.setText("二维码已失效\n请点「刷新二维码」")
+        self.lbl_status.setText(msg or "二维码已失效，请点击「刷新二维码」")
+        self.btn_refresh.setEnabled(True)
+
+
 class MainWindow(QMainWindow):
+    # v1.6 自定义版：歌单导入后台线程 → 界面线程的信号
+    pl_playlists_ready = Signal(int, int, str)        # account_id, 歌单数, 错误文案
+    pl_songs_ready = Signal(int, object)              # playlist_id, {"stage": "saved/matched/error", ...}
+    pl_match_progress = Signal(int, int, int)         # playlist_id, 已处理到第几条(1起), matched(1/2)
+    pl_link_imported = Signal(int, str)               # playlist_id(0=失败), 错误文案
+    pl_cookie_done = Signal(object, str)              # Cookie 登录结果: account dict 或 None, 错误文案
+
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
@@ -1409,6 +1727,19 @@ class MainWindow(QMainWindow):
         self._video_detached = False  # v1.5.5：播放画面是否已分离
         self._video_window = None
         self._detached_video = None
+        self._fs_overlay = None      # v1.6 自定义版：全屏顶部播放信息浮层
+        self._fs_chrome_visible = True
+        # v1.6 自定义版：歌单导入中心状态（本地库懒加载，避免启动时碰磁盘）
+        self._pl_store_obj = None
+        self._pl_matcher = plimport.CatalogMatcher()
+        self._pl_loading = set()
+        self._pl_ktv_cache = {}
+        self.pl_songs = []
+        self.pl_current_playlist_id = None
+        self._pl_accounts = {}
+        # 歌单页「用户 → 歌单」折叠状态：分组键 "acc:<账号id>" / "shared"，持久化到 config.json
+        _fold = self.cfg.get("pl_collapsed") or []
+        self._pl_collapsed = set(str(x) for x in _fold) if isinstance(_fold, (list, tuple)) else set()
         self.setWindowTitle(f"{APP_TITLE} v{VERSION}")
         self.setMinimumSize(1024, 640)
         self.resize(1280, 800)
@@ -1447,7 +1778,7 @@ class MainWindow(QMainWindow):
         header_bar.setObjectName("headerBar")
         hlay = QHBoxLayout(header_bar)
         hlay.setContentsMargins(16, 6, 16, 6)
-        self.header_label = QLabel("麦动KTV")
+        self.header_label = QLabel("宅家KTV by沈七")
         self.header_label.setStyleSheet("font-size:18px; font-weight:bold; color:#ffffff;")
         hlay.addWidget(self.header_label)
         self.header_bar = header_bar
@@ -1561,6 +1892,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_search_tab(), "搜索")
         # 本地曲库页签（mac v1.1 / Windows v1.5.7 双端显示）
         self.tabs.addTab(self._build_local_tab(), "本地")
+        # v1.6 自定义版：我的缓存页签（直接点播已下载的歌）
+        self.cache_tab = self._build_cache_tab()
+        self.tabs.addTab(self.cache_tab, "我的缓存")
+        # v1.6 自定义版：歌单导入页签（扫码导入四大音乐平台个人歌单，多用户管理）
+        self.pl_tab = self._build_playlist_tab()
+        self.tabs.addTab(self.pl_tab, "歌单导入")
         # v1.5.7：历史歌曲记录页签
         self.tabs.addTab(self._build_history_tab(), "历史")
         self.tabs.addTab(self._build_settings_tab(), "设置")
@@ -1761,6 +2098,1140 @@ class MainWindow(QMainWindow):
     def _on_local_changed(self):
         self._refresh_local_label()
         self._do_local_search(0)
+
+    # ── 我的缓存页签（v1.6 自定义版） ──
+    def _build_cache_tab(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.cache_search = QLineEdit()
+        self.cache_search.setPlaceholderText("在已缓存的歌里搜歌名 / 歌手")
+        self.cache_search.textChanged.connect(lambda _t: self._refresh_cache_table())
+        b_refresh = QPushButton("刷新")
+        b_refresh.clicked.connect(self._refresh_cache_table)
+        b_open = QPushButton("打开缓存文件夹")
+        b_open.clicked.connect(self._open_cache_dir)
+        row.addWidget(self.cache_search, 1)
+        row.addWidget(b_refresh)
+        row.addWidget(b_open)
+        box.addLayout(row)
+        self.cache_info_label = QLabel("已缓存歌曲：—")
+        box.addWidget(self.cache_info_label)
+        # 双击直接播（都是本地文件，不走网络）
+        self.cache_table = SongTable(
+            self.controller.play_immediately, self.controller.play_immediately)
+        # v1.6 自定义版：右键管理（删除缓存等）+ 多选批量删除
+        self.cache_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.cache_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.cache_table.customContextMenuRequested.connect(self._cache_menu)
+        box.addWidget(self.cache_table, 1)
+        row2 = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(
+            lambda: self.cache_table.selected_song() and self._order(self.cache_table.selected_song()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(
+            lambda: self.cache_table.selected_song() and self.controller.play_immediately(self.cache_table.selected_song()))
+        b_del = QPushButton("删除选中缓存")
+        b_del.clicked.connect(self._delete_selected_cache)
+        hint = QLabel("均为已下载到本地的歌曲，点播不依赖网络；双击播放，右键可删除/打开文件夹（可按住 Ctrl/Shift 多选）")
+        hint.setStyleSheet("color:#9aa1b8;")
+        row2.addWidget(b1)
+        row2.addWidget(b2)
+        row2.addWidget(b_del)
+        row2.addStretch(1)
+        row2.addWidget(hint)
+        box.addLayout(row2)
+        return w
+
+    def _scan_cache_files(self):
+        """列出缓存目录里已下载的歌曲文件 [(filename, size)]。"""
+        cache_dir = (self.cfg.get("cache_dir") or "").strip()
+        out = []
+        if not cache_dir or not os.path.isdir(cache_dir):
+            return out
+        try:
+            names = os.listdir(cache_dir)
+        except OSError:
+            return out
+        for fn in names:
+            if not fn.lower().endswith(".ts"):
+                continue
+            p = os.path.join(cache_dir, fn)
+            try:
+                sz = os.path.getsize(p)
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            # 公告污染文件（旧版本下载到的通知视频）不算歌曲
+            if sz == core.ANNOUNCE_FILE_SIZE:
+                continue
+            out.append((fn, sz))
+        return out
+
+    def _refresh_cache_table(self, *_args):
+        if not hasattr(self, "cache_table"):
+            return
+        files = self._scan_cache_files()
+        info = {}
+        if files:
+            try:
+                info = self.controller.db.songs_by_filenames([fn for fn, _sz in files]) or {}
+            except Exception:  # noqa: BLE001
+                info = {}
+        songs = []
+        total_all = 0
+        total_size = 0
+        for fn, sz in files:
+            total_all += 1
+            total_size += sz
+            song = info.get(fn)
+            if song:
+                song = dict(song)
+            else:
+                song = {
+                    "id": f"cache:{fn}",
+                    "title": os.path.splitext(fn)[0],
+                    "singer": "未知歌手",
+                    "language": "",
+                    "filename": fn,
+                }
+            song["_cache_size"] = sz
+            songs.append(song)
+        kw = self.cache_search.text().strip().lower()
+        if kw:
+            songs = [s for s in songs
+                     if kw in (s.get("title", "") + " " + s.get("singer", "")).lower()]
+        songs.sort(key=lambda s: s.get("title", ""))
+        self.cache_table.set_songs(songs)
+        cache_dir = (self.cfg.get("cache_dir") or "").strip()
+        mb = total_size / 1024 / 1024
+        extra = f"，筛选出 {len(songs)} 首" if kw else ""
+        self.cache_info_label.setText(
+            f"已缓存歌曲：{total_all} 首，占用 {mb:.0f} MB{extra}　目录：{cache_dir or '未设置'}"
+        )
+
+    def _open_cache_dir(self):
+        cache_dir = (self.cfg.get("cache_dir") or "").strip()
+        if not cache_dir or not os.path.isdir(cache_dir):
+            self.statusBar().showMessage("缓存目录不存在，先下载几首歌吧")
+            return
+        try:
+            os.startfile(cache_dir)  # Windows
+        except Exception:
+            try:
+                from PySide6.QtGui import QDesktopServices
+                from PySide6.QtCore import QUrl
+                QDesktopServices.openUrl(QUrl.fromLocalFile(cache_dir))
+            except Exception:
+                pass
+
+    # ── 我的缓存：右键管理（v1.6 自定义版） ──
+    def _cache_selected_songs(self):
+        """当前选中的缓存歌曲（按表格行号映射，多选时返回多首）。"""
+        rows = sorted({idx.row() for idx in self.cache_table.selectionModel().selectedRows()})
+        if not rows and 0 <= self.cache_table.currentRow() < len(self.cache_table.songs):
+            rows = [self.cache_table.currentRow()]
+        return [self.cache_table.songs[r] for r in rows if 0 <= r < len(self.cache_table.songs)]
+
+    def _cache_song_path(self, song):
+        fn = (song.get("filename") or "").strip()
+        cache_dir = (self.cfg.get("cache_dir") or "").strip()
+        if not fn or not cache_dir:
+            return ""
+        return os.path.join(cache_dir, fn)
+
+    def _cache_menu(self, pos):
+        idx = self.cache_table.indexAt(pos)
+        if not idx.isValid():
+            return
+        row = idx.row()
+        # 右键点在未选中的行上：先切到这一行；点在多选范围内则保留多选
+        if row not in {i.row() for i in self.cache_table.selectionModel().selectedRows()}:
+            self.cache_table.selectRow(row)
+        songs = self._cache_selected_songs()
+        if not songs:
+            return
+        song = self.cache_table.songs[row] if 0 <= row < len(self.cache_table.songs) else songs[0]
+        menu = QMenu(self)
+        a_play = menu.addAction("▶ 立即播放")
+        a_order = menu.addAction("＋ 点歌")
+        menu.addSeparator()
+        if len(songs) > 1:
+            a_del = menu.addAction(f"🗑 从缓存删除选中的 {len(songs)} 首")
+        else:
+            a_del = menu.addAction("🗑 从缓存删除")
+        a_open = menu.addAction("📂 打开所在文件夹")
+        a_copy = menu.addAction("复制歌名")
+        act = menu.exec(self.cache_table.viewport().mapToGlobal(pos))
+        if act is None:
+            return
+        if act == a_play:
+            self.controller.play_immediately(song)
+        elif act == a_order:
+            self._order(song)
+        elif act == a_del:
+            self._delete_cache_songs(songs)
+        elif act == a_open:
+            self._open_cache_file_dir(song)
+        elif act == a_copy:
+            QApplication.clipboard().setText(f"{song.get('title', '')} - {song.get('singer', '')}")
+
+    def _delete_selected_cache(self):
+        songs = self._cache_selected_songs()
+        if not songs:
+            self.statusBar().showMessage("请先在列表里选中要删除的缓存歌曲")
+            return
+        self._delete_cache_songs(songs)
+
+    def _open_cache_file_dir(self, song):
+        p = self._cache_song_path(song)
+        folder = os.path.dirname(p) if p else (self.cfg.get("cache_dir") or "").strip()
+        if not folder or not os.path.isdir(folder):
+            self.statusBar().showMessage("缓存目录不存在")
+            return
+        try:
+            if p and os.path.isfile(p) and os.name == "nt":
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
+                return
+        except Exception:
+            pass
+        try:
+            os.startfile(folder)
+        except Exception:
+            pass
+
+    def _delete_cache_songs(self, songs):
+        """从缓存目录删除选中歌曲（含同名 .lrc 歌词），删前二次确认。"""
+        targets = []
+        for s in songs:
+            p = self._cache_song_path(s)
+            if p and os.path.isfile(p):
+                targets.append((s, p))
+        if not targets:
+            self.statusBar().showMessage("选中的缓存文件已经不在了，已刷新列表")
+            self._refresh_cache_table()
+            return
+        names = "、".join(f"《{s.get('title', '')}》" for s, _p in targets[:4])
+        more = f" 等 {len(targets)} 首" if len(targets) > 4 else ""
+        size_mb = sum(os.path.getsize(p) for _s, p in targets) / 1024 / 1024
+        has_lrc = any(os.path.isfile(os.path.splitext(p)[0] + ".lrc") for _s, p in targets)
+        cur = self.controller.current or {}
+        playing_hit = any(cur.get("filename") == s.get("filename") for s, _p in targets)
+        msg = (f"确定从缓存删除 {names}{more} 吗？\n共可释放约 {size_mb:.1f} MB。"
+               + ("\n同时会删除对应的歌词文件（.lrc）。" if has_lrc else "")
+               + ("\n\n注意：其中包含正在播放的歌曲，删除后会先停止播放。" if playing_hit else "")
+               + "\n\n删除后想再唱需要重新联网下载。")
+        ret = QMessageBox.question(self, "删除缓存", msg,
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        ok, fails = 0, []
+        for s, p in targets:
+            if cur and cur.get("filename") == s.get("filename"):
+                try:
+                    if self.player:
+                        self.player.stop()
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            try:
+                os.remove(p)
+                lrc = os.path.splitext(p)[0] + ".lrc"
+                if os.path.isfile(lrc):
+                    try:
+                        os.remove(lrc)
+                    except OSError:
+                        pass
+                ok += 1
+                log(f"[cache-del] removed {os.path.basename(p)}")
+            except OSError as e:
+                log(f"[cache-del] remove failed {p}: {e}")
+                fails.append(s.get("title", "") or os.path.basename(p))
+        self._refresh_cache_table()
+        if fails:
+            QMessageBox.warning(
+                self, "删除缓存",
+                f"已删除 {ok} 首；{len(fails)} 首删除失败（可能正在播放或被其他程序占用）：\n"
+                + "、".join(fails[:6]))
+        else:
+            self.statusBar().showMessage(f"已从缓存删除 {ok} 首歌曲")
+
+    # ── 歌单导入页签（v1.6 自定义版）：扫码登录四大平台 + 链接导入 + 多用户歌单管理 ──
+    def _pl_store(self):
+        if self._pl_store_obj is None:
+            self._pl_store_obj = plimport.PlaylistStore(PLAYLIST_DB_PATH)
+        return self._pl_store_obj
+
+    def _build_playlist_tab(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        box.setSpacing(6)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("扫码登录："))
+        self.pl_platform = QComboBox()
+        for key, name in plimport.PLATFORMS:
+            self.pl_platform.addItem(name, key)
+        self.pl_platform.setMinimumWidth(110)
+        row.addWidget(self.pl_platform)
+        self.pl_login_btn = QPushButton("扫码登录")
+        self.pl_login_btn.clicked.connect(self._playlist_login)
+        row.addWidget(self.pl_login_btn)
+        # v1.6.1：网易云扫码被风控拦截时的备用方案——粘贴浏览器 Cookie 登录
+        self.pl_cookie_btn = QPushButton("Cookie 登录")
+        self.pl_cookie_btn.setToolTip(
+            "网易云扫码被风控拦截（如提示 8821）时的备用登录：\n"
+            "在浏览器登录 music.163.com 后，按 F12 从任意请求的请求头复制 Cookie 粘贴进来")
+        self.pl_cookie_btn.clicked.connect(self._playlist_cookie_login)
+        row.addWidget(self.pl_cookie_btn)
+        row.addSpacing(10)
+        row.addWidget(QLabel("歌单链接："))
+        self.pl_link_input = QLineEdit()
+        self.pl_link_input.setPlaceholderText(
+            "粘贴网易云 / QQ音乐 / 酷狗 / 汽水音乐的歌单分享链接或分享口令（不登录也能用），回车导入")
+        self.pl_link_input.returnPressed.connect(self._playlist_import_link)
+        row.addWidget(self.pl_link_input, 1)
+        self.pl_link_btn = QPushButton("导入歌单")
+        self.pl_link_btn.clicked.connect(self._playlist_import_link)
+        row.addWidget(self.pl_link_btn)
+        box.addLayout(row)
+
+        split = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(4)
+        self.pl_info_label = QLabel("还没有歌单：点上方「扫码登录」导入你的音乐 App 歌单，或粘贴歌单链接\n（导入后点击用户名可折叠/展开该用户的歌单）")
+        self.pl_info_label.setWordWrap(True)
+        lv.addWidget(self.pl_info_label)
+        self.pl_list = QListWidget()
+        self.pl_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.pl_list.customContextMenuRequested.connect(self._pl_list_menu)
+        self.pl_list.currentItemChanged.connect(self._pl_item_selected)
+        self.pl_list.itemClicked.connect(self._pl_item_clicked)
+        lv.addWidget(self.pl_list, 1)
+        lrow = QHBoxLayout()
+        b_refresh = QPushButton("刷新")
+        b_refresh.setToolTip("刷新选中的歌单歌曲 / 选中的用户歌单列表")
+        b_refresh.clicked.connect(self._pl_refresh_selected)
+        b_del = QPushButton("删除")
+        b_del.setToolTip("删除选中的歌单或用户（只删本软件记录）")
+        b_del.clicked.connect(self._pl_delete_selected)
+        self.pl_fold_btn = QPushButton("折叠全部")
+        self.pl_fold_btn.setToolTip("一键折叠 / 展开所有分组（点击左侧用户名也可单独折叠/展开）")
+        self.pl_fold_btn.clicked.connect(self._pl_toggle_all_groups)
+        lrow.addWidget(b_refresh)
+        lrow.addWidget(b_del)
+        lrow.addWidget(self.pl_fold_btn)
+        lv.addLayout(lrow)
+        split.addWidget(left)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(4)
+        self.pl_title_label = QLabel("在左侧选择一个歌单，这里会显示歌单里的歌曲和点播状态")
+        self.pl_title_label.setWordWrap(True)
+        rv.addWidget(self.pl_title_label)
+        self.pl_table = QTableWidget(0, 4)
+        self.pl_table.setHorizontalHeaderLabels(["#", "歌名", "歌手", "点播状态"])
+        self.pl_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.pl_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.pl_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.pl_table.setAlternatingRowColors(True)
+        self.pl_table.setShowGrid(False)
+        self.pl_table.verticalHeader().setVisible(False)
+        self.pl_table.verticalHeader().setDefaultSectionSize(34)
+        from PySide6.QtWidgets import QHeaderView
+        hh = self.pl_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.Fixed)
+        hh.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.pl_table.setColumnWidth(0, 52)
+        self.pl_table.setColumnWidth(2, 190)
+        self.pl_table.setColumnWidth(3, 110)
+        self.pl_table.cellDoubleClicked.connect(self._pl_table_double_clicked)
+        rv.addWidget(self.pl_table, 1)
+        rrow = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(self._pl_order_selected)
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(self._pl_play_selected)
+        b3 = QPushButton("全部点歌（可点播）")
+        b3.clicked.connect(self._pl_order_all)
+        self.pl_progress = QLabel("")
+        self.pl_progress.setStyleSheet("color:#9aa1b8;")
+        hint = QLabel("歌单歌曲会自动匹配曲库：✓ 可点播=曲库有；未收录=曲库暂无")
+        hint.setStyleSheet("color:#9aa1b8;")
+        rrow.addWidget(b1)
+        rrow.addWidget(b2)
+        rrow.addWidget(b3)
+        rrow.addWidget(self.pl_progress)
+        rrow.addStretch(1)
+        rrow.addWidget(hint)
+        rv.addLayout(rrow)
+        split.addWidget(right)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 3)
+        split.setSizes([320, 900])
+        box.addWidget(split, 1)
+        return w
+
+    # ── 歌单导入：数据展示 ──
+    def _pl_playlist_item_text(self, p, account=None):
+        name = p.get("name") or "未命名歌单"
+        if account:
+            return f"🎵 {name}（{p.get('song_count') or 0} 首）"
+        plat = plimport.PLATFORM_NAMES.get(p.get("platform", ""), p.get("platform", ""))
+        return f"🎵 [{plat}] {name}（{p.get('song_count') or 0} 首）"
+
+    # ── 歌单导入：左树折叠/展开 ──
+    def _pl_group_key(self, item):
+        """列表项所属分组键：acc:<账号id> 或 shared；无分组返回 ""。"""
+        if item is None:
+            return ""
+        return str(item.data(Qt.UserRole + 1) or "")
+
+    def _pl_is_group_head(self, item):
+        d = item.data(Qt.UserRole) if item is not None else None
+        return bool(d and d[0] in ("account", "group"))
+
+    def _pl_group_head_text(self, base, key):
+        arrow = "▸" if key in self._pl_collapsed else "▾"
+        return f"{arrow} {base}"
+
+    def _pl_save_collapsed(self):
+        try:
+            self.cfg["pl_collapsed"] = sorted(self._pl_collapsed)
+            save_config(self.cfg)
+        except Exception:
+            pass
+
+    def _pl_apply_collapse_state(self):
+        """按 self._pl_collapsed 刷新分组头箭头、子项显隐与「折叠全部」按钮文案。"""
+        if not hasattr(self, "pl_list"):
+            return
+        groups = set()
+        for i in range(self.pl_list.count()):
+            it = self.pl_list.item(i)
+            key = self._pl_group_key(it)
+            if not key:
+                continue
+            if self._pl_is_group_head(it):
+                groups.add(key)
+                base = it.data(Qt.UserRole + 2) or ""
+                it.setText(self._pl_group_head_text(base, key))
+                it.setToolTip(f"点击{'展开' if key in self._pl_collapsed else '折叠'}该分组；右键有更多操作")
+            else:
+                it.setHidden(key in self._pl_collapsed)
+        btn = getattr(self, "pl_fold_btn", None)
+        if btn is not None:
+            btn.setText("展开全部" if groups and groups <= self._pl_collapsed else "折叠全部")
+
+    def _pl_toggle_group(self, key, collapse=None):
+        if not key:
+            return
+        if collapse is None:
+            collapse = key not in self._pl_collapsed
+        if collapse:
+            self._pl_collapsed.add(key)
+        else:
+            self._pl_collapsed.discard(key)
+        self._pl_apply_collapse_state()
+        self._pl_save_collapsed()
+
+    def _pl_item_clicked(self, item):
+        """点击用户行 / 「链接导入的歌单」分组行 → 折叠或展开其下歌单。"""
+        if self._pl_is_group_head(item):
+            self._pl_toggle_group(self._pl_group_key(item))
+
+    def _pl_toggle_all_groups(self):
+        groups = set()
+        for i in range(self.pl_list.count()):
+            it = self.pl_list.item(i)
+            if self._pl_is_group_head(it):
+                groups.add(self._pl_group_key(it))
+        if not groups:
+            return
+        if groups <= self._pl_collapsed:   # 已全部折叠 → 全部展开
+            self._pl_collapsed -= groups
+        else:                               # 否则（含部分折叠）→ 全部折叠
+            self._pl_collapsed |= groups
+        self._pl_apply_collapse_state()
+        self._pl_save_collapsed()
+
+    def _refresh_playlist_tree(self, select_playlist_id=None, keep_selection=False):
+        """重建左侧「用户 → 歌单」树。keep_selection=True 时尽量保持当前选中歌单。
+        每个用户（及「链接导入的歌单」）可点击折叠/展开；折叠状态存在 config.json。"""
+        if not hasattr(self, "pl_list"):
+            return
+        store = self._pl_store()
+        if select_playlist_id is None and keep_selection:
+            select_playlist_id = self.pl_current_playlist_id
+        try:
+            accounts = store.list_accounts()
+            playlists = store.list_playlists()
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] read store failed: {e}")
+            return
+        self._pl_accounts = {a["id"]: a for a in accounts}
+        valid_groups = {f"acc:{a['id']}" for a in accounts}
+        if any(not x["account_id"] for x in playlists):
+            valid_groups.add("shared")
+        pruned = self._pl_collapsed & valid_groups   # 删掉已不存在的账号/分组
+        if pruned != self._pl_collapsed:
+            self._pl_collapsed = pruned
+            self._pl_save_collapsed()
+        target_item = None
+        target_group = ""
+        self.pl_list.blockSignals(True)
+        try:
+            self.pl_list.clear()
+            for a in accounts:
+                key = f"acc:{a['id']}"
+                plat_name = plimport.PLATFORM_NAMES.get(a["platform"], a["platform"])
+                mine = [x for x in playlists if x["account_id"] == a["id"]]
+                base = f"👤 {a['nickname']}（{plat_name}）· {len(mine)} 个歌单"
+                head = QListWidgetItem()
+                head.setData(Qt.UserRole, ("account", a["id"]))
+                head.setData(Qt.UserRole + 1, key)
+                head.setData(Qt.UserRole + 2, base)
+                head.setText(self._pl_group_head_text(base, key))
+                f = head.font()
+                f.setBold(True)
+                head.setFont(f)
+                head.setFlags(Qt.ItemIsEnabled)
+                head.setToolTip("点击折叠/展开该用户的歌单；右键可刷新歌单列表或删除该用户")
+                self.pl_list.addItem(head)
+                for p in mine:
+                    it = QListWidgetItem("    " + self._pl_playlist_item_text(p, a))
+                    it.setData(Qt.UserRole, ("playlist", p["id"]))
+                    it.setData(Qt.UserRole + 1, key)
+                    it.setToolTip(f"创建者：{p.get('creator') or a['nickname']}　右键可刷新/重命名/删除")
+                    it.setHidden(key in self._pl_collapsed)
+                    self.pl_list.addItem(it)
+                    if select_playlist_id == p["id"]:
+                        target_item = it
+                        target_group = key
+            shared = [x for x in playlists if not x["account_id"]]
+            if shared:
+                key = "shared"
+                base = f"🔗 链接导入的歌单 · {len(shared)} 个歌单"
+                head = QListWidgetItem()
+                head.setData(Qt.UserRole, ("group", "shared"))
+                head.setData(Qt.UserRole + 1, key)
+                head.setData(Qt.UserRole + 2, base)
+                head.setText(self._pl_group_head_text(base, key))
+                f = head.font()
+                f.setBold(True)
+                head.setFont(f)
+                head.setFlags(Qt.ItemIsEnabled)
+                head.setToolTip("点击折叠/展开链接导入的歌单")
+                self.pl_list.addItem(head)
+                for p in shared:
+                    it = QListWidgetItem("    " + self._pl_playlist_item_text(p))
+                    it.setData(Qt.UserRole, ("playlist", p["id"]))
+                    it.setData(Qt.UserRole + 1, key)
+                    it.setToolTip("通过歌单分享链接导入　右键可刷新/重命名/删除")
+                    it.setHidden(key in self._pl_collapsed)
+                    self.pl_list.addItem(it)
+                    if select_playlist_id == p["id"]:
+                        target_item = it
+                        target_group = key
+        finally:
+            self.pl_list.blockSignals(False)
+        # 要定位的歌单恰好被折叠着 → 先展开它所在分组，保证选中项可见
+        if target_item is not None and target_group and target_group in self._pl_collapsed:
+            self._pl_collapsed.discard(target_group)
+            self._pl_save_collapsed()
+        self._pl_apply_collapse_state()
+        st = store.stats()
+        if st["playlists"] or st["accounts"]:
+            self.pl_info_label.setText(
+                f"账号 {st['accounts']} 个 · 歌单 {st['playlists']} 个 · 曲目 {st['songs']} 首（可点播 {st['matched']} 首）")
+        else:
+            self.pl_info_label.setText(
+                "还没有歌单：点上方「扫码登录」导入你的音乐 App 歌单，或粘贴歌单链接\n（导入后点击用户名可折叠/展开该用户的歌单）")
+        if target_item is not None:
+            self.pl_list.setCurrentItem(target_item)
+            self._pl_item_selected(target_item, None)
+        elif not playlists:
+            self.pl_current_playlist_id = None
+            self.pl_table.setRowCount(0)
+            self.pl_songs = []
+            self.pl_title_label.setText("在左侧选择一个歌单，这里会显示歌单里的歌曲和点播状态")
+
+    def _pl_update_item_text(self, pid):
+        pl = self._pl_store().get_playlist(pid)
+        if not pl:
+            return
+        acct = self._pl_accounts.get(pl["account_id"]) if pl.get("account_id") else None
+        for i in range(self.pl_list.count()):
+            it = self.pl_list.item(i)
+            d = it.data(Qt.UserRole)
+            if d and d[0] == "playlist" and d[1] == pid:
+                it.setText(("    " if acct is not None else "    ") + self._pl_playlist_item_text(pl, acct))
+                break
+
+    def _pl_set_status_cell(self, row_idx, matched):
+        txt = "✓ 可点播" if matched == 1 else ("未收录" if matched == 2 else "匹配中…")
+        item = QTableWidgetItem(txt)
+        if matched == 2:
+            item.setForeground(QColor("#9aa1b8"))
+        if 0 <= row_idx < self.pl_table.rowCount():
+            self.pl_table.setItem(row_idx, 3, item)
+
+    def _pl_show_playlist(self, pid):
+        store = self._pl_store()
+        pl = store.get_playlist(pid)
+        if not pl:
+            self.pl_table.setRowCount(0)
+            self.pl_songs = []
+            return
+        rows = store.get_songs(pid)
+        self.pl_songs = rows
+        total = len(rows)
+        matched = sum(1 for r in rows if r.get("matched") == 1)
+        pending = sum(1 for r in rows if not r.get("matched"))
+        self.pl_table.setRowCount(total)
+        for i, r in enumerate(rows):
+            self.pl_table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
+            self.pl_table.setItem(i, 1, QTableWidgetItem(r.get("title", "")))
+            self.pl_table.setItem(i, 2, QTableWidgetItem(r.get("singer", "")))
+            self._pl_set_status_cell(i, r.get("matched"))
+        acct_txt = ""
+        if pl.get("account_id"):
+            a = self._pl_accounts.get(pl["account_id"]) or store.get_account(pl["account_id"])
+            if a:
+                acct_txt = f" · {a.get('nickname', '')}"
+        plat_txt = plimport.PLATFORM_NAMES.get(pl.get("platform", ""), pl.get("platform", ""))
+        state = ""
+        if not rows:
+            state = "（还没有歌曲，点左下「刷新」读取）"
+        elif pending and pid not in self._pl_loading:
+            state = f"（还有 {pending} 首待匹配，稍候自动开始）"
+        elif pid in self._pl_loading and pending:
+            state = f"（正在匹配曲库 0/{total}…）"
+        self.pl_title_label.setText(
+            f"《{pl.get('name', '')}》{plat_txt}{acct_txt} · 共 {total} 首，可点播 {matched} 首{state}")
+
+    def _pl_ktv_song(self, row):
+        """歌单曲目反查曲库里对应的 KTV 歌曲（带缓存）。"""
+        sid = row.get("ktv_song_id") or ""
+        if not sid:
+            return None
+        if sid in self._pl_ktv_cache:
+            return self._pl_ktv_cache[sid]
+        try:
+            song = self.controller.db.song_by_id(sid)
+        except Exception:
+            song = None
+        self._pl_ktv_cache[sid] = song
+        return song
+
+    # ── 歌单导入：选中 / 加载 / 匹配 ──
+    def _pl_item_selected(self, current, _previous=None):
+        if current is None:
+            return
+        d = current.data(Qt.UserRole)
+        if not d or d[0] != "playlist":
+            return
+        pid = d[1]
+        self.pl_current_playlist_id = pid
+        self._pl_load_playlist(pid)
+
+    def _pl_load_playlist(self, pid):
+        store = self._pl_store()
+        pl = store.get_playlist(pid)
+        if not pl:
+            return
+        rows = store.get_songs(pid)
+        if rows:
+            self._pl_show_playlist(pid)
+            if any(not r.get("matched") for r in rows):
+                self._pl_start_match(pid)
+            return
+        if pid in self._pl_loading:
+            self.pl_title_label.setText(f"正在读取《{pl.get('name', '')}》的歌曲…")
+            return
+        self._pl_start_fetch(pid)
+
+    def _pl_start_fetch(self, pid, title=None):
+        if pid in self._pl_loading:
+            self.statusBar().showMessage("这个歌单正在读取中，请稍候…")
+            return
+        self._pl_loading.add(pid)
+        pl = self._pl_store().get_playlist(pid) or {}
+        self.pl_title_label.setText(title or f"正在读取《{pl.get('name', '')}》的歌曲…")
+        self.pl_progress = getattr(self, "pl_progress", None)
+        threading.Thread(target=self._pl_fetch_worker, args=(pid,), daemon=True).start()
+
+    def _pl_fetch_worker(self, pid):
+        """后台线程：拉歌单歌曲 → 存库 → 匹配曲库（结束后发信号回界面线程）。"""
+        store = plimport.PlaylistStore(PLAYLIST_DB_PATH)
+        try:
+            pl = store.get_playlist(pid)
+            if not pl:
+                raise plimport.ImportError_("歌单记录不存在")
+            account = store.get_account(pl["account_id"]) if pl.get("account_id") else None
+            ad = plimport.adapter_for(pl["platform"])
+            res = ad.songs(account, pl["pl_id"])
+            songs = [s for s in (res.get("songs") or []) if s.get("title")]
+            if not songs:
+                raise plimport.ImportError_("没有取到歌曲：歌单可能为空、仅自己可见，或登录已过期（重新扫码后再试）")
+            name = pl.get("name") or res.get("name") or f"歌单 {pl['pl_id']}"
+            creator = pl.get("creator") or res.get("creator") or ""
+            store.upsert_playlist(pl.get("account_id") or 0, pl["platform"], pl["pl_id"],
+                                  name, creator, len(songs), pl.get("cover") or "")
+            store.replace_songs(pid, songs)
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] fetch songs failed pid={pid}: {type(e).__name__}: {e}")
+            self._pl_loading.discard(pid)
+            store.close()
+            self.pl_songs_ready.emit(pid, {"stage": "error", "error": str(e)})
+            return
+        # 先让界面显示「匹配中」，再跑匹配
+        self.pl_songs_ready.emit(pid, {"stage": "saved"})
+        self._pl_match_in_worker(store, pid)
+
+    def _pl_start_match(self, pid):
+        if pid in self._pl_loading:
+            return
+        self._pl_loading.add(pid)
+        threading.Thread(target=self._pl_match_worker, args=(pid,), daemon=True).start()
+
+    def _pl_match_worker(self, pid):
+        store = plimport.PlaylistStore(PLAYLIST_DB_PATH)
+        try:
+            self._pl_match_in_worker(store, pid)
+        finally:
+            store.close()
+
+    def _pl_match_in_worker(self, store, pid):
+        def prog(i, total, s):
+            self.pl_match_progress.emit(pid, i, int(s.get("matched") or 0))
+        try:
+            plimport.match_playlist_songs(self.controller.db, store, pid,
+                                          on_progress=prog, matcher=self._pl_matcher)
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] match failed pid={pid}: {type(e).__name__}: {e}")
+        finally:
+            self._pl_loading.discard(pid)
+        self.pl_songs_ready.emit(pid, {"stage": "matched"})
+
+    # ── 歌单导入：扫码登录 / 链接导入后台线程 ──
+    def _playlist_login(self):
+        platform = self.pl_platform.currentData()
+        try:
+            session = plimport.new_qr_session(platform)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "扫码登录", str(e))
+            return
+        dlg = QRLoginDialog(session, platform, self)
+        if dlg.exec() == QDialog.Accepted and dlg.account:
+            self._pl_on_login(dlg.account)
+
+    # ── 歌单导入：Cookie 登录（备用，仅网易云） ──
+    def _playlist_cookie_login(self):
+        platform = self.pl_platform.currentData()
+        if platform != "netease":
+            QMessageBox.information(
+                self, "Cookie 登录",
+                "Cookie 登录目前只用于网易云音乐（扫码被风控拦截时的备用方案）。\n"
+                "QQ音乐 / 酷狗音乐 / 汽水音乐请用「扫码登录」，或直接用歌单分享链接导入。")
+            return
+        from PySide6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getMultiLineText(
+            self, "网易云 Cookie 登录",
+            "浏览器打开 music.163.com 并登录 → 按 F12 → Network（网络）→\n"
+            "点任意一条发往 music.163.com 的请求 → 复制 Request Headers 里的整段 Cookie\n"
+            "（必须包含 MUSIC_U=...），粘贴到下面：",
+            "")
+        if not ok or not (text or "").strip():
+            return
+        self.statusBar().showMessage("正在验证网易云 Cookie…")
+        threading.Thread(target=self._pl_cookie_login_worker, args=(text,), daemon=True).start()
+
+    def _pl_cookie_login_worker(self, text):
+        try:
+            acct = plimport.adapter_for("netease").login_cookie(text)
+            self.pl_cookie_done.emit(acct, "")
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] cookie login failed: {type(e).__name__}: {e}")
+            self.pl_cookie_done.emit(None, str(e))
+
+    def _on_pl_cookie_done(self, account, err):
+        if err or not account:
+            self.statusBar().showMessage("Cookie 登录失败")
+            QMessageBox.warning(
+                self, "Cookie 登录",
+                f"Cookie 登录失败：\n{err or '未知错误'}\n\n"
+                "提示：需要复制的是请求头里的整段 Cookie（不是 document.cookie），且必须包含 MUSIC_U=...")
+            return
+        self._pl_on_login(account)
+
+    def _pl_on_login(self, account):
+        try:
+            aid = self._pl_store().upsert_account(account)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "扫码登录", f"保存账号失败：{e}")
+            return
+        # 新登录/重登的账号自动展开，方便直接看到刚同步的歌单
+        if f"acc:{aid}" in self._pl_collapsed:
+            self._pl_collapsed.discard(f"acc:{aid}")
+            self._pl_save_collapsed()
+        self._pl_auto_select_account = aid
+        self._refresh_playlist_tree(keep_selection=True)
+        self.statusBar().showMessage(f"登录成功：{account.get('nickname', '')}，正在读取歌单列表…")
+        threading.Thread(target=self._pl_fetch_playlists_worker,
+                         args=(aid, account), daemon=True).start()
+
+    def _pl_fetch_playlists_worker(self, aid, account):
+        try:
+            ad = plimport.adapter_for(account["platform"])
+            pls = ad.playlists(account)
+            st = plimport.PlaylistStore(PLAYLIST_DB_PATH)
+            keep = set()
+            for p in pls:
+                keep.add(str(p["pl_id"]))
+                st.upsert_playlist(aid, account["platform"], p["pl_id"],
+                                   p.get("name") or "未命名歌单",
+                                   p.get("creator") or account.get("nickname") or "",
+                                   p.get("count") or 0, p.get("cover") or "")
+            for row in st.list_playlists(aid):
+                if str(row["pl_id"]) not in keep:
+                    st.delete_playlist(row["id"])
+            st.close()
+            self.pl_playlists_ready.emit(aid, len(pls), "")
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] fetch playlists failed account={aid}: {type(e).__name__}: {e}")
+            self.pl_playlists_ready.emit(aid, 0, str(e))
+
+    def _on_pl_playlists_ready(self, aid, n, err):
+        if err:
+            self.statusBar().showMessage(f"读取歌单失败：{err}")
+            QMessageBox.warning(self, "歌单", f"读取该用户的歌单失败：\n{err}\n\n可在左侧右键该用户重新刷新。")
+            return
+        select_pid = None
+        if getattr(self, "_pl_auto_select_account", None) == aid:
+            self._pl_auto_select_account = None
+            mine = self._pl_store().list_playlists(aid)
+            if mine:
+                select_pid = mine[0]["id"]
+        self._refresh_playlist_tree(select_playlist_id=select_pid,
+                                    keep_selection=(select_pid is None))
+        acct = self._pl_store().get_account(aid) or {}
+        self.statusBar().showMessage(f"已同步「{acct.get('nickname', '')}」的歌单：{n} 个")
+
+    def _on_pl_songs_ready(self, pid, payload):
+        payload = payload or {}
+        stage = payload.get("stage")
+        if stage == "error":
+            self._pl_loading.discard(pid)
+            err = payload.get("error") or "歌单读取失败"
+            if pid == self.pl_current_playlist_id:
+                self.pl_title_label.setText(f"歌单读取失败：{err}")
+            self.statusBar().showMessage(f"歌单读取失败：{err}")
+            return
+        if stage == "saved":
+            if pid == self.pl_current_playlist_id:
+                self._pl_show_playlist(pid)
+                self.pl_progress.setText("正在匹配曲库…")
+            return
+        if stage == "matched":
+            self._pl_loading.discard(pid)
+            if pid == self.pl_current_playlist_id:
+                self._pl_show_playlist(pid)
+                self.pl_progress.setText("曲库匹配完成")
+            self._pl_update_item_text(pid)
+            st = self._pl_store().stats()
+            self.pl_info_label.setText(
+                f"账号 {st['accounts']} 个 · 歌单 {st['playlists']} 个 · 曲目 {st['songs']} 首（可点播 {st['matched']} 首）")
+            self.statusBar().showMessage("曲库匹配完成：可点播的歌可直接点歌")
+
+    def _on_pl_match_progress(self, pid, idx, matched):
+        if pid != self.pl_current_playlist_id:
+            return
+        r = idx - 1
+        total = len(self.pl_songs)
+        if 0 <= r < total:
+            self.pl_songs[r]["matched"] = matched
+            self._pl_set_status_cell(r, matched)
+        self.pl_progress.setText(f"正在匹配曲库 {idx}/{total}…")
+        if idx == total or idx % 10 == 0:
+            m = sum(1 for s in self.pl_songs if s.get("matched") == 1)
+            pl = self._pl_store().get_playlist(pid) or {}
+            acct_txt = ""
+            if pl.get("account_id"):
+                a = self._pl_accounts.get(pl["account_id"])
+                if a:
+                    acct_txt = f" · {a.get('nickname', '')}"
+            plat_txt = plimport.PLATFORM_NAMES.get(pl.get("platform", ""), "")
+            self.pl_title_label.setText(
+                f"《{pl.get('name', '')}》{plat_txt}{acct_txt} · 共 {total} 首，可点播 {m} 首")
+
+    def _playlist_import_link(self):
+        text = self.pl_link_input.text().strip()
+        if not text:
+            self.statusBar().showMessage("请先粘贴歌单分享链接或分享口令")
+            return
+        if getattr(self, "_pl_link_busy", False):
+            return
+        self._pl_link_busy = True
+        self.pl_link_btn.setEnabled(False)
+        self.statusBar().showMessage("正在解析并导入歌单，请稍候…")
+        hint = self.pl_platform.currentData() or ""
+        threading.Thread(target=self._pl_import_link_worker,
+                         args=(text, hint), daemon=True).start()
+
+    def _pl_import_link_worker(self, text, hint):
+        pid, err = 0, ""
+        st = None
+        try:
+            platform, pl_id = plimport.parse_share_link(text, hint)
+            res = plimport.fetch_shared_playlist(platform, pl_id)
+            songs = res["songs"]
+            st = plimport.PlaylistStore(PLAYLIST_DB_PATH)
+            pid = st.upsert_playlist(0, platform, pl_id,
+                                     res.get("name") or f"歌单 {pl_id}",
+                                     res.get("creator") or "", len(songs))
+            st.replace_songs(pid, songs)
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] import link failed: {type(e).__name__}: {e}")
+            err = str(e)
+        finally:
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:
+                    pass
+        self.pl_link_imported.emit(pid, err)
+
+    def _on_pl_link_imported(self, pid, err):
+        self._pl_link_busy = False
+        self.pl_link_btn.setEnabled(True)
+        if err or not pid:
+            self.statusBar().showMessage("导入歌单失败")
+            QMessageBox.warning(self, "导入歌单", err or "导入失败：没取到歌单内容，请检查链接")
+            return
+        self.pl_link_input.clear()
+        self._refresh_playlist_tree(select_playlist_id=pid)
+        self.statusBar().showMessage("歌单已导入，正在匹配曲库…")
+
+    # ── 歌单导入：左树操作（刷新/删除/重命名/右键菜单） ──
+    def _pl_selected_item(self):
+        cur = self.pl_list.currentItem()
+        return cur, (cur.data(Qt.UserRole) if cur else None)
+
+    def _pl_refresh_selected(self):
+        _cur, d = self._pl_selected_item()
+        if not d:
+            self.statusBar().showMessage("请先在左侧选择歌单或用户")
+            return
+        if d[0] == "playlist":
+            self._pl_start_fetch(d[1], title="正在刷新歌单歌曲并重新匹配…")
+        else:
+            acct = self._pl_store().get_account(d[1])
+            if acct:
+                self.statusBar().showMessage(f"正在刷新「{acct.get('nickname', '')}」的歌单列表…")
+                threading.Thread(target=self._pl_fetch_playlists_worker,
+                                 args=(d[1], acct), daemon=True).start()
+
+    def _pl_delete_selected(self):
+        _cur, d = self._pl_selected_item()
+        if not d:
+            self.statusBar().showMessage("请先在左侧选择要删除的歌单或用户")
+            return
+        if d[0] == "playlist":
+            self._pl_delete_playlist(d[1])
+        else:
+            self._pl_delete_account(d[1])
+
+    def _pl_delete_playlist(self, pid):
+        store = self._pl_store()
+        pl = store.get_playlist(pid)
+        if not pl:
+            return
+        ret = QMessageBox.question(
+            self, "删除歌单",
+            f"确定删除歌单《{pl.get('name', '')}》吗？\n只删除本软件里的歌单记录，不影响音乐 App 里的原歌单。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        store.delete_playlist(pid)
+        if self.pl_current_playlist_id == pid:
+            self.pl_current_playlist_id = None
+        self._refresh_playlist_tree()
+        self.statusBar().showMessage(f"已删除歌单《{pl.get('name', '')}》")
+
+    def _pl_delete_account(self, aid):
+        store = self._pl_store()
+        acct = store.get_account(aid)
+        if not acct:
+            return
+        n = len(store.list_playlists(aid))
+        plat = plimport.PLATFORM_NAMES.get(acct.get("platform", ""), acct.get("platform", ""))
+        ret = QMessageBox.question(
+            self, "删除用户",
+            f"确定删除用户「{acct.get('nickname', '')}」（{plat}）及其 {n} 个歌单吗？\n"
+            "只清理本软件里该用户的歌单记录，不影响音乐 App 账号本身。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        # 正在显示的歌单若属于该用户，先清空右侧
+        cur_pl = store.get_playlist(self.pl_current_playlist_id) if self.pl_current_playlist_id else None
+        if cur_pl and cur_pl.get("account_id") == aid:
+            self.pl_current_playlist_id = None
+            self.pl_table.setRowCount(0)
+            self.pl_songs = []
+        store.delete_account(aid)
+        self._refresh_playlist_tree()
+        self.statusBar().showMessage(f"已删除用户「{acct.get('nickname', '')}」及其歌单")
+
+    def _pl_rename_playlist(self, pid):
+        from PySide6.QtWidgets import QInputDialog
+        pl = self._pl_store().get_playlist(pid)
+        if not pl:
+            return
+        name, ok = QInputDialog.getText(self, "重命名歌单", "歌单名称：", text=pl.get("name") or "")
+        if not ok or not name.strip():
+            return
+        self._pl_store().rename_playlist(pid, name.strip())
+        self._refresh_playlist_tree(select_playlist_id=pid)
+        self._pl_item_selected(self._pl_selected_item()[0], None)
+        self.statusBar().showMessage("歌单已重命名")
+
+    def _pl_list_menu(self, pos):
+        it = self.pl_list.itemAt(pos)
+        if not it:
+            return
+        d = it.data(Qt.UserRole)
+        if not d:
+            return
+        menu = QMenu(self)
+        key = self._pl_group_key(it)
+        fold_label = f"展开{'该用户的歌单' if d[0] == 'account' else '歌单'}" \
+            if key in self._pl_collapsed else \
+            f"折叠{'该用户的歌单' if d[0] == 'account' else '歌单'}"
+        if d[0] == "playlist":
+            a_fold = menu.addAction(fold_label)
+            a_view = menu.addAction("查看歌曲")
+            a_refresh = menu.addAction("刷新歌曲（重新读取并匹配）")
+            a_all = menu.addAction("全部点歌（可点播）")
+            a_rename = menu.addAction("重命名歌单")
+            menu.addSeparator()
+            a_del = menu.addAction("🗑 删除歌单")
+        elif d[0] == "account":
+            a_view = a_all = a_rename = None
+            a_fold = menu.addAction(fold_label)
+            a_refresh = menu.addAction("刷新该用户的歌单列表")
+            menu.addSeparator()
+            a_del = menu.addAction("🗑 删除该用户及其歌单")
+        elif d[0] == "group":
+            a_fold = menu.addAction(fold_label)
+            act = menu.exec(self.pl_list.viewport().mapToGlobal(pos))
+            if act is not None and act == a_fold:
+                self._pl_toggle_group(key)
+            return
+        else:
+            return
+        act = menu.exec(self.pl_list.viewport().mapToGlobal(pos))
+        if act is None:
+            return
+        if d[0] == "playlist":
+            pid = d[1]
+            self.pl_list.setCurrentItem(it)
+            if act == a_fold:
+                self._pl_toggle_group(key)
+            elif act == a_view:
+                self._pl_load_playlist(pid)
+            elif act == a_refresh:
+                self._pl_start_fetch(pid, title="正在刷新歌单歌曲并重新匹配…")
+            elif act == a_all:
+                self._pl_order_all()
+            elif act == a_rename:
+                self._pl_rename_playlist(pid)
+            elif act == a_del:
+                self._pl_delete_playlist(pid)
+        else:
+            aid = d[1]
+            if act == a_fold:
+                self._pl_toggle_group(key)
+            elif act == a_refresh:
+                acct = self._pl_store().get_account(aid)
+                if acct:
+                    self.statusBar().showMessage(f"正在刷新「{acct.get('nickname', '')}」的歌单列表…")
+                    threading.Thread(target=self._pl_fetch_playlists_worker,
+                                     args=(aid, acct), daemon=True).start()
+            elif act == a_del:
+                self._pl_delete_account(aid)
+
+    # ── 歌单导入：右侧曲目点歌 ──
+    def _pl_table_double_clicked(self, row, _col):
+        self._pl_order_row(row)
+
+    def _pl_order_row(self, row, play=False):
+        if not (0 <= row < len(self.pl_songs)):
+            return False
+        r = self.pl_songs[row]
+        song = self._pl_ktv_song(r) if r.get("matched") == 1 else None
+        if not song:
+            self.statusBar().showMessage("这首歌暂未收录到曲库，换一首试试；也可以右键歌单点「刷新歌曲」重新匹配")
+            return False
+        if play:
+            self.controller.play_immediately(song)
+        else:
+            self._order(song)
+        return True
+
+    def _pl_order_selected(self):
+        row = self.pl_table.currentRow()
+        if row < 0:
+            self.statusBar().showMessage("请先在右侧列表选中一首歌")
+            return
+        self._pl_order_row(row)
+
+    def _pl_play_selected(self):
+        row = self.pl_table.currentRow()
+        if row < 0:
+            self.statusBar().showMessage("请先在右侧列表选中一首歌")
+            return
+        self._pl_order_row(row, play=True)
+
+    def _pl_order_all(self):
+        if not self.pl_current_playlist_id or not self.pl_songs:
+            self.statusBar().showMessage("请先在左侧选择一个歌单")
+            return
+        songs = []
+        for r in self.pl_songs:
+            if r.get("matched") == 1:
+                s = self._pl_ktv_song(r)
+                if s:
+                    songs.append(s)
+        pl = self._pl_store().get_playlist(self.pl_current_playlist_id) or {}
+        if not songs:
+            self.statusBar().showMessage("这个歌单里还没有可点播的歌，稍等匹配完成或右键「刷新歌曲」")
+            return
+        ret = QMessageBox.question(
+            self, "全部点歌",
+            f"把《{pl.get('name', '')}》里可点播的 {len(songs)} 首歌全部加入已点列表吗？\n"
+            "（已在已点列表里或正在播放的歌会自动跳过）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        added = 0
+        for s in songs:
+            try:
+                ok, _msg = self.controller.add_to_queue(s)
+            except Exception:
+                ok = False
+            if ok:
+                added += 1
+        self.statusBar().showMessage(
+            f"已加入已点列表 {added} 首（共 {len(songs)} 首可点播，其余已在列表或正在播放）")
 
     # ── 历史歌曲记录页签（v1.5.7） ──
     def _build_history_tab(self):
@@ -2147,11 +3618,14 @@ class MainWindow(QMainWindow):
         box = QVBoxLayout(w)
         info = QLabel(
             f"{APP_TITLE} v{VERSION}\n\n"
-            "本程序是安卓开源版「麦动KTV」的 Windows 衍生版，协议与曲库来源与原版一致。\n"
+            "本程序是在「麦动KTV」桌面版基础上修改的 Windows 自定义增强版（宅家KTV by沈七）。\n"
+            "新增功能：歌单导入（网易云/QQ音乐/酷狗/汽水音乐 扫码登录或分享链接导入，多用户歌单管理、曲库匹配点播）、\n"
+            "「我的缓存」管理（右键删除/打开文件夹/批量删除）、按钮皮肤重做、全屏播放信息浮层。\n\n"
             "原作者：杨家三郎（麦动开发者）\n"
+            "麦动KTV 桌面版：https://github.com/jj5437-commits/maidong-ktv-windows\n"
             "原项目：https://github.com/ktv668899/maidong-ktv\n"
             "　　　　https://gitee.com/weishilong/maidong-ktv\n\n"
-            "本衍生版免费、开源、禁止商用。许可证全文如下："
+            "本衍生版基于原协议与曲库，免费、开源、禁止商用，并保留原作者署名。许可证全文如下："
         )
         info.setWordWrap(True)
         box.addWidget(info)
@@ -2172,7 +3646,7 @@ class MainWindow(QMainWindow):
         c.state_changed.connect(self._refresh_now)
         c.play_now.connect(self._play_local)
         c.download_progress.connect(self._on_dl_progress)
-        c.download_done.connect(lambda s, p: self.statusBar().showMessage(f"下载完成：{s.get('title', '')}"))
+        c.download_done.connect(self._on_download_done)
         c.download_failed.connect(self._on_dl_failed)
         c.skip_failed.connect(self._on_skip_failed)
         c.catalog_progress.connect(self._on_catalog_progress)
@@ -2186,6 +3660,28 @@ class MainWindow(QMainWindow):
         c.update_progress.connect(self._on_update_progress)
         c.update_downloaded.connect(self._on_update_downloaded)
         c.update_failed.connect(self._on_update_failed)
+        # v1.6 自定义版：切到「我的缓存」时自动刷新列表
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        # v1.6.1 自定义版：歌单导入后台线程 → UI 线程
+        self.pl_playlists_ready.connect(self._on_pl_playlists_ready)
+        self.pl_songs_ready.connect(self._on_pl_songs_ready)
+        self.pl_match_progress.connect(self._on_pl_match_progress)
+        self.pl_link_imported.connect(self._on_pl_link_imported)
+        self.pl_cookie_done.connect(self._on_pl_cookie_done)
+
+    def _on_tab_changed(self, index):
+        try:
+            if self.tabs.widget(index) is self.cache_tab:
+                self._refresh_cache_table()
+            elif self.tabs.widget(index) is self.pl_tab:
+                self._refresh_playlist_tree(keep_selection=True)
+        except Exception:
+            pass
+
+    def _on_download_done(self, song, path):
+        self.statusBar().showMessage(f"下载完成：{song.get('title', '')}")
+        # v1.6 自定义版：新下载的歌立刻出现在「我的缓存」
+        self._refresh_cache_table()
 
     # ── 初始化 ──
     def _init_player_and_db(self):
@@ -2247,6 +3743,7 @@ class MainWindow(QMainWindow):
         self._do_local_search(0)
         self.controller.start_local_scan(quiet_if_unset=True)
         self._refresh_history()
+        self._refresh_cache_table()
         # v1.5.7：启动后台检查软件更新（可关；连不上静默，不打扰）
         if not _IS_DARWIN and self.cfg.get("auto_update_check", True):
             QTimer.singleShot(
@@ -2424,6 +3921,9 @@ class MainWindow(QMainWindow):
         cur_txt = f"{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "—"
         nxt_txt = f"{nxt.get('title', '')} - {nxt.get('singer', '')}" if nxt else "—"
         self.header_label.setText(f"当前：{cur_txt}　　下一首：{nxt_txt}")
+        # v1.6 自定义版：同步全屏顶部浮层
+        if self._fs_overlay is not None:
+            self._fs_overlay.set_now_next(cur, nxt)
 
     # ── 播放 ──
     def _play_local(self, song):
@@ -2555,7 +4055,7 @@ class MainWindow(QMainWindow):
                         self.controller.play_immediately(_song)
             else:
                 self._idle_since = None
-        # 全屏时鼠标静止 3 秒自动隐藏控制条（光标轮询，mpv 嵌入窗口不转发鼠标事件）
+        # 全屏时鼠标静止 3 秒自动隐藏控制条与顶部信息浮层（光标轮询，mpv 嵌入窗口不转发鼠标事件）
         if self._is_fullscreen:
             from PySide6.QtGui import QCursor
 
@@ -2563,12 +4063,15 @@ class MainWindow(QMainWindow):
             if self._last_cursor_pos is not None and cur_pos != self._last_cursor_pos:
                 self._cursor_idle_s = 0.0
                 if not self.ctrl_widget.isVisible():
-                    self.ctrl_widget.setVisible(True)
+                    self._set_fs_chrome(True)
             else:
                 self._cursor_idle_s += 0.25
                 if self._cursor_idle_s >= 3.0 and self.ctrl_widget.isVisible():
-                    self.ctrl_widget.setVisible(False)
+                    self._set_fs_chrome(False)
             self._last_cursor_pos = cur_pos
+            # 浮层位置跟随主窗口（显示器/分辨率变化时也不错位）
+            if self._fs_overlay is not None and self._fs_overlay.isVisible():
+                self._fs_overlay.follow(self)
         if self.lyric_lines:
             ms = int(pos * 1000)
             cur_idx = -1
@@ -2581,6 +4084,12 @@ class MainWindow(QMainWindow):
                 self.lyric_cur.setText(self.lyric_lines[cur_idx][1])
                 nxt = self.lyric_lines[cur_idx + 1][1] if cur_idx + 1 < len(self.lyric_lines) else ""
                 self.lyric_next.setText(nxt)
+        # v1.6 自定义版：全屏浮层同步当前歌词字幕
+        if self._fs_overlay is not None:
+            _cur_lyric = self.lyric_cur.text()
+            if _cur_lyric == "暂无歌词":
+                _cur_lyric = ""
+            self._fs_overlay.set_lyric(_cur_lyric)
 
     # ── 全屏（v1.1） ──
     def _toggle_fullscreen(self):
@@ -2588,6 +4097,31 @@ class MainWindow(QMainWindow):
             self._exit_fullscreen()
         else:
             self._enter_fullscreen()
+
+    def _set_fs_chrome(self, visible):
+        """全屏时控制条与顶部信息浮层一起显示/隐藏（v1.6 自定义版）。"""
+        self._fs_chrome_visible = bool(visible)
+        self.ctrl_widget.setVisible(bool(visible))
+        ov = self._fs_overlay
+        if ov is not None:
+            if visible:
+                self._sync_overlay()
+                ov.follow(self)
+                ov.show()
+                ov.raise_()
+            else:
+                ov.hide()
+
+    def _sync_overlay(self):
+        """把当前/下一首/歌词同步到全屏浮层。"""
+        ov = self._fs_overlay
+        if ov is None:
+            return
+        cur = self.controller.current
+        nxt = self.controller.queue[0] if self.controller.queue else None
+        ov.set_now_next(cur, nxt)
+        _lrc = self.lyric_cur.text() if hasattr(self, "lyric_cur") else ""
+        ov.set_lyric("" if _lrc == "暂无歌词" else _lrc)
 
     def _enter_fullscreen(self):
         self._is_fullscreen = True
@@ -2599,6 +4133,15 @@ class MainWindow(QMainWindow):
         self.ctrl_widget.setVisible(True)
         self._cursor_idle_s = 0.0
         self.showFullScreen()
+        # v1.6 自定义版：全屏顶部播放信息浮层（正在播放 / 下一首 / 歌词字幕）
+        if self._fs_overlay is None:
+            try:
+                self._fs_overlay = FullscreenInfoOverlay()
+            except Exception as e:  # noqa: BLE001
+                log(f"[ui] fullscreen overlay create failed: {e}")
+                self._fs_overlay = None
+        if self._fs_overlay is not None:
+            QTimer.singleShot(80, lambda: self._set_fs_chrome(True) if self._is_fullscreen else None)
         log("[ui] enter fullscreen")
 
     def _exit_fullscreen(self):
@@ -2609,6 +4152,8 @@ class MainWindow(QMainWindow):
         self.header_bar.setVisible(True)
         self.statusBar().setVisible(True)
         self.ctrl_widget.setVisible(True)
+        if self._fs_overlay is not None:
+            self._fs_overlay.hide()
         log("[ui] exit fullscreen")
 
     # ── 播放画面分离 / 合回（v1.5.5） ──
@@ -2749,9 +4294,19 @@ class MainWindow(QMainWindow):
         if (self.cfg.get("local_dir") or "").strip() != _old_local_dir:
             self._refresh_local_label()
             self.controller.start_local_scan()
+        # v1.6 自定义版：缓存目录可能变了，刷新「我的缓存」
+        self._refresh_cache_table()
 
     def closeEvent(self, event):
         self.controller.shutting_down = True
+        # v1.6 自定义版：独立置顶的全屏浮层随主窗口一起关掉，避免残留窗口拖住进程
+        if self._fs_overlay is not None:
+            try:
+                self._fs_overlay.hide()
+                self._fs_overlay.close()
+            except Exception:
+                pass
+            self._fs_overlay = None
         # v1.5.5：分离的播放画面窗口随主窗口一起关掉
         if self._video_window is not None:
             try:

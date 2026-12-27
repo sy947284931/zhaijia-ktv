@@ -66,11 +66,15 @@ if exist icon.png set ICONARGS=%ICONARGS% --add-data "icon.png;."
 if not exist icon.ico echo NOTE: icon.ico not found, building without EXE icon.
 
 echo [3/4] Building EXE with PyInstaller (onefile, runtime-tmpdir under ProgramData)...
-python -m PyInstaller --noconfirm --onefile --windowed --name MaidongKTV-Win-v1.5.7 --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv maidong_win.py
+REM ZhaiJiaKTV (ASCII build name for the GBK console): the release EXE is
+REM renamed to the branded Chinese name when publishing (see README).
+REM qrcode / pycryptodome are imported lazily by playlist_import.py, hence the
+REM explicit --hidden-import / --collect-submodules flags.
+python -m PyInstaller --noconfirm --onefile --windowed --name ZhaiJiaKTV --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv --hidden-import qrcode --collect-submodules qrcode --hidden-import Crypto.Cipher.AES --hidden-import Crypto.Cipher.PKCS1_v1_5 --hidden-import Crypto.PublicKey.RSA maidong_win.py
 if errorlevel 1 goto :fail
 
 echo [4/4] Running selftest...
-dist\MaidongKTV-Win-v1.5.7.exe --selftest
+dist\ZhaiJiaKTV.exe --selftest
 echo Selftest exit code: %ERRORLEVEL%
 echo Log: %LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log
 goto :eof

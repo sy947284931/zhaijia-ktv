@@ -1,93 +1,124 @@
 <div align="center">
 
-# 🎤 麦动KTV 桌面版
+# 🎤 宅家KTV by沈七
 
-**同云端曲库（71 万首）的桌面点歌播放器，Windows / macOS 双平台**
+**原「麦动KTV 桌面版」的自定义增强版 · 同云端曲库（71 万首）的 Windows 桌面点歌播放器**
 
-[![Release](https://img.shields.io/github/v/release/jj5437-commits/maidong-ktv-windows?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest)
-[![下载](https://img.shields.io/github/downloads/jj5437-commits/maidong-ktv-windows/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/jj5437-commits/maidong-ktv-windows/releases)
-
-[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.7) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
+基于 [麦动KTV 桌面版](https://github.com/jj5437-commits/maidong-ktv-windows) 修改 · 原作者 [杨家三郎](https://github.com/ktv668899/maidong-ktv)
 
 </div>
 
-安卓开源版「麦动KTV」的桌面衍生版：同一套云端曲库、同一套歌曲源，
-在 Windows 与 macOS 电脑上搜歌、点歌、切原唱/伴唱，和电视版体验一致。
-**个人非商用，免费开源。**
+> ⚠️ **声明**：本项目是个人学习、非商用的衍生修改版，**完全免费、开源、禁止商用**。
+> 按原许可证要求，保留原作者署名与原项目地址（见文末「致谢与许可证」）。
+> 曲库与歌曲源与原版一致，均来自原「麦动KTV」项目。
+
+## 🌟 本版增强（宅家KTV by沈七）
+
+在麦动KTV 桌面版 v1.5.7 基础上新增 / 改进（版本号 `1.5.7-custom`，不参与上游自动更新，避免自定义功能被覆盖）：
+
+### 1. 「歌单导入」页签 —— 网易云 / QQ音乐 / 酷狗 / 汽水音乐
+
+- **扫码登录**：选平台 → 点「扫码登录」→ 用对应手机 App 扫码并确认，自动读取该账号的歌单列表
+- **分享链接导入**：不登录也能用。粘贴四大平台的歌单分享链接 / 分享口令 → 点「导入歌单」
+- **多用户、多账号管理**：同一平台可登录多个账号，不同平台可共存；数据存在
+  `%LOCALAPPDATA%\MaidongKTVWin\playlists.db`（按「用户 → 歌单」「🔗 链接导入的歌单」分组）
+- **按用户折叠 / 展开**：点击左侧用户名（或「链接导入的歌单」分组行）即可折叠/展开其下的歌单，
+  名字前有 `▾ / ▸` 箭头和歌单数；歌单太多时点左下角「折叠全部」一键收起，方便在多个用户之间切换；
+  折叠状态写入配置，下次打开保持；定位到被折叠分组里的歌单时会自动展开该分组
+- **曲库自动匹配**：导入后自动把歌单曲目与 71 万首曲库匹配，右侧列表标出「✓ 可点播 / 未收录」；
+  双击或点「点歌」「立即播放」直接加入已点列表；「全部点歌（可点播）」一键把整张歌单加入排队
+- **右键管理**：歌单可刷新歌曲、重命名、删除；用户可刷新歌单列表、删除（只删本软件记录，不影响音乐 App 账号）
+- **网易云扫码已升级 eapi 加密协议 + `type=3`**（旧的明文扫码接口已过时）；若账号被风控（如返回 `8821`），
+  可用「Cookie 登录」备用：浏览器登录 `music.163.com` 后按 F12，从任意请求的请求头复制整段 Cookie
+  （必须包含 `MUSIC_U=...`）粘贴即可
+
+> 说明：四平台接口来自公开网页端 / 客户端接口，官方改版后可能失效；匹配按「歌名 + 歌手」启发式判断，
+> 曲库没有原唱但收了翻唱版时，会匹配到翻唱版并标为「✓ 可点播」。
+
+### 2. 「我的缓存」页签 —— 右键管理缓存歌曲
+
+- 缓存表右键菜单：**▶ 立即播放 / ＋ 点歌 / 🗑 从缓存删除 / 📂 打开所在文件夹 / 复制歌名**
+- 支持按住 **Ctrl / Shift 多选** 后批量删除（多选时菜单显示「从缓存删除选中的 N 首」），表下方也有「删除选中缓存」按钮
+- 删除前二次确认并提示可释放空间；同名 `.lrc` 歌词一并删除；删除正在播放的歌会先停止播放
+
+### 3. 界面美化
+
+- **按钮皮肤重做**：四套皮肤（深色金 / 浅色 / 护眼绿 / 深蓝）的按钮统一为渐变底 + 圆角 + 悬停/按下/焦点态
+- **全屏播放信息浮层**：F11 全屏时顶部显示「▶ 正在播放 / ⏭ 下一首 + 当前歌词字幕」的半透明浮层，
+  鼠标穿透不挡画面，随控制条 3 秒静止一起隐藏
+
+### 4. 与原版的数据兼容
+
+- 数据目录沿用 `%LOCALAPPDATA%\MaidongKTVWin\`（`muse.db` 曲库、`cloud-song\` 缓存、`config.json`、
+  `played_history.json`、`playlists.db` 歌单），从麦动KTV 升级过来**原有缓存歌曲、已点列表、配置全部沿用不丢**
+- 版本号带 `-custom` 后缀，程序会跳过上游自动更新，不会被覆盖回原版
 
 ## 📸 软件截图
 
+> 截图来自原「麦动KTV 桌面版」，本版界面在此基础上增加了「歌单导入」页签与缓存右键菜单。
+
 ### 主界面与播放
 
-![麦动KTV主界面与播放](docs/screenshots/01-main-playing.svg)
+![宅家KTV主界面与播放](docs/screenshots/01-main-playing.svg)
 
 ### 歌手分类筛选
 
-![麦动KTV歌手分类筛选](docs/screenshots/02-singer-categories.svg)
+![宅家KTV歌手分类筛选](docs/screenshots/02-singer-categories.svg)
 
 ### 四套皮肤
 
-![麦动KTV四套皮肤](docs/screenshots/03-skins.svg)
+![宅家KTV四套皮肤](docs/screenshots/03-skins.svg)
 
 ### 播放画面分离
 
-![麦动KTV播放画面分离](docs/screenshots/04-detached-video.svg)
+![宅家KTV播放画面分离](docs/screenshots/04-detached-video.svg)
 
-## ✨ 功能
+## ✨ 原版功能（继承自麦动KTV 桌面版）
 
 - **71 万首云端曲库**：首次启动自动下载曲库索引，之后搜歌点歌即下即唱
 - **搜歌**：歌名 / 歌手 / 拼音首字母（如 `PA`）；歌手页签可搜歌手、按歌手列歌点歌
 - **原唱 / 伴唱切换**：双音轨歌曲自动切轨；单音轨按声道切换（设置里可改声道模式）
 - **全屏播放**：控制条「全屏」按钮 / F11 / 双击画面切换，Esc 退出；控制条鼠标静止自动隐藏
 - **续播**：已点列表与播放进度自动保存，每次打开从上次歌曲和进度继续
-- **闲置自动随机播放**：没人点歌、当前也没在播时，闲置 60 秒后自动从已点过的歌曲里随机播一首（设置里可关；一点歌立刻切过去，不抢正在播的歌）
+- **闲置自动随机播放**：没人点歌、当前也没在播时，闲置 60 秒后自动从已点过的歌曲里随机播一首
 - **皮肤**：深色金 / 浅色 / 护眼绿 / 深蓝四套，设置里切换，立即生效
-- **歌手分类**：歌手页签可按港台男 / 港台女 / 内地男 / 内地女 / 组合 / 外国 / 热门 / 其他·未分类筛选，热门主流按热度排在前面
-- **播放画面分离**：控制条「分离画面」可把视频画面独立成悬浮窗口（可拖动、改大小），关掉即合回主窗口
-- **本地曲库**：设置里填一个本地 MV 文件夹（外接硬盘也行），
-  程序自动扫描入库（独立 `local.db`，不动云端曲库），「本地」页签里
-  搜歌点歌、连播、续播和云端歌一样；本地文件多为单音轨，伴唱按钮
-  自动置灰；无同名 `.lrc` 时歌词区显示「暂无歌词」
-- **历史记录**：「历史」页签按播放时间倒序显示播过的歌（云端/本地都记），
-  双击或点「点歌」直接加入已点，可一键清空
-- **软件自动更新**（Windows 版）：启动时后台检查 GitHub 新版，有新版弹窗
-  提示，确认后自动下载（带进度、可取消、校验完整性）并启动新版；
-  设置里可关自动检查，也可手动「检查软件更新」
-- **曲库下载断点续传**：首次下载曲库（约 430MB）中断后自动重试，
-  关掉软件重开也会接着上次进度下，不用从头来
+- **歌手分类**：港台男 / 港台女 / 内地男 / 内地女 / 组合 / 外国 / 热门 / 其他·未分类
+- **播放画面分离**：控制条「分离画面」可把视频画面独立成悬浮窗口，关掉即合回主窗口
+- **本地曲库**：设置里填本地 MV 文件夹自动扫描入库（独立 `local.db`），「本地」页签搜歌点歌
+- **历史记录**：「历史」页签按播放时间倒序显示播过的歌（云端/本地都记），双击或点「点歌」加入已点
 - **歌词同步**：同名 `.lrc` 文件放进歌曲缓存目录即可同步显示（MV 画面自带字幕）
-- **深色 KTV 风界面**：仿安卓电视版布局，大字号列表，右侧歌词 + 已点列表常驻
+- **曲库下载断点续传**、**深色 KTV 风界面**等
 
 ## 🚀 使用
 
 ### Windows
 
-1. 到 [Windows v1.5.7 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.7) 下载 `KTV-Windows.-v1.5.7.exe`
-2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
-   存 `%LOCALAPPDATA%\MaidongKTVWin\`）
-3. 搜歌 → 点歌 → 开唱
+1. 下载发布页的 `宅家KTV by沈七.exe`
+2. 双击运行。若本机之前装过麦动KTV，会直接沿用 `%LOCALAPPDATA%\MaidongKTVWin\` 里的曲库、缓存与歌单；
+   新机器首次启动会提示下载曲库（约 430MB，解压后约 1GB）
+3. 搜歌 → 点歌 → 开唱；想导入自己的歌单 → 切到「歌单导入」页签
 
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
-> 本地曲库：在「设置」里填本地 MV 文件夹路径（保存后自动扫描），
-> 之后在「本地」页签点歌；文件夹内容变化后点「重新扫描」即可。
-> 自测：`KTV-Windows.-v1.5.7.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+> 歌单数据在 `%LOCALAPPDATA%\MaidongKTVWin\playlists.db`。
+> 自测：`宅家KTV by沈七.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
 
 ### macOS（Apple Silicon）
 
-1. 到 [Mac v1.2 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) 下载 `MaidongKTV-Mac-v1.2.zip`，解压后把 `MaidongKTV-Mac-v1.2.app` 拖到“应用程序”
-2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
-   存 `~/Library/Application Support/MaidongKTVWin/`）
-3. 搜歌 → 点歌 → 开唱
-
-> 歌曲缓存默认在 `~/Movies/MaidongKTV/`，设置里可改目录。
-> 本地曲库：在「设置」里填本地 MV 文件夹路径，点「重新扫描」入库，
-> 之后在「本地」页签点歌；文件夹内容变化后再扫一次即可（新增入库、
-> 已删清掉）。
+本自定义增强目前以 Windows 版为主构建与验证；macOS 版功能同上游，请到
+[麦动KTV 桌面版](https://github.com/jj5437-commits/maidong-ktv-windows) 获取。
 
 > ⚠️ 歌曲源有按出口 IP 的试用窗口风控，取址失败时程序会明确提示，稍后再试即可；
 > 源站协议变更时需更新取址配置（见 `maidong_core.py` 顶部常量）。
 
 ## 📝 更新记录
+
+**v1.5.7-custom（宅家KTV by沈七）**：在麦动KTV 桌面版 v1.5.7 基础上新增：
+①「歌单导入」页签——网易云 / QQ音乐 / 酷狗 / 汽水音乐 扫码登录（网易云走新版 eapi 加密协议 +
+Cookie 登录备用）或分享链接导入，多用户 / 多歌单管理，用户分组可折叠 / 展开（折叠全部、状态持久化），
+曲库自动匹配并标出「✓ 可点播 / 未收录」，双击 / 点歌 / 立即播放 / 全部点歌；
+②「我的缓存」管理——缓存表右键菜单（立即播放 / 点歌 / 从缓存删除 / 打开所在文件夹 / 复制歌名），
+Ctrl/Shift 多选批量删除、二次确认、连带删同名 `.lrc`、删正在播先停播；
+③ 按钮皮肤重做（四套皮肤渐变按钮）、全屏顶部播放信息浮层；版本号带 `-custom` 不参与上游自动更新。
 
 **v1.5.7**：新增本地曲库（Windows 版跟进 Mac 版：设置里填本地 MV
 文件夹自动扫描入库，「本地」页签搜歌点歌连播，单音轨伴唱置灰）；
@@ -193,11 +224,26 @@ Windows 也能直接运行），另补 MSVCP140(_1).dll 到根目录作兜底；
 
 ## 🔨 从源码构建（Windows）
 
-需要 Python 3.11+、mpv-2.dll（shinchiro/mpv-winbuild-cmake 的
+需要 Python 3.10+、`mpv-2.dll`（shinchiro/mpv-winbuild-cmake 的
 mpv-dev-x86_64 包内 libmpv-2.dll 改名），以及 `bundled_dlls\` 里的
 vulkan-1.dll、msvcp140.dll、msvcp140_1.dll（见 `build_exe.bat` 顶部说明；
-缺失会明确报错，不静默打包）。运行 `build_exe.bat`
-（纯 ASCII + CRLF）一键装依赖、打包、自测。
+缺失会明确报错，不静默打包）。
+
+依赖见 `requirements.txt`（PySide6、python-mpv、requests、cryptography、
+qrcode、pycryptodome、pyinstaller）。运行 `build_exe.bat` 一键装依赖、打包、
+自测（脚本保持纯 ASCII + CRLF，产物为 `dist\ZhaiJiaKTV.exe`，发布时重命名为
+`宅家KTV by沈七.exe`）；也可以直接执行：
+
+```bash
+python -m PyInstaller --noconfirm --onefile --windowed --name "宅家KTV by沈七" ^
+  --runtime-tmpdir "C:\ProgramData\MaidongKTVWin" ^
+  --add-binary "mpv-2.dll;." --add-binary "bundled_dlls\vulkan-1.dll;." ^
+  --add-binary "bundled_dlls\msvcp140.dll;." --add-binary "bundled_dlls\msvcp140_1.dll;." ^
+  --add-data "icon.png;." --add-data "LICENSE.txt;." ^
+  --hidden-import mpv --hidden-import qrcode --collect-submodules qrcode ^
+  --hidden-import Crypto.Cipher.AES --hidden-import Crypto.Cipher.PKCS1_v1_5 ^
+  --hidden-import Crypto.PublicKey.RSA maidong_win.py
+```
 
 > PyInstaller onefile 必须带 `--runtime-tmpdir C:\ProgramData\MaidongKTVWin`
 > （中文用户名 TEMP 路径会让内嵌原生 DLL 失效，已实测）。
@@ -205,21 +251,17 @@ vulkan-1.dll、msvcp140.dll、msvcp140_1.dll（见 `build_exe.bat` 顶部说明�
 源码结构：
 
 - `maidong_core.py` — 协议 / 曲库同步 / 取址 / 心跳 / 下载 / 歌手查询
-- `maidong_win.py` — 界面 / 播放 / 状态持久化 / 自测
-- `smoke_test.py` — GUI 冒烟测试
-- `test_core.py` — 核心逻辑测试
-- `build_mac.sh` — macOS 构建脚本（见下）
-
-## 🍎 从源码构建（macOS，Apple Silicon）
-
-需要 Homebrew：`brew install python@3.11 mpv`，然后在 Mac 本机运行
-`build_mac.sh`（建 venv、装依赖、PyInstaller 打 `.app`、去重 libmpv、
-重签名、自测）。产物 `dist/MaidongKTV-Mac-v1.2.app`，拷到
-`/Applications` 即可从启动台打开。首次启动自动下载曲库，数据在
-`~/Library/Application Support/MaidongKTVWin`。
+- `maidong_win.py` — 界面 / 播放 / 状态持久化 / 歌单与缓存页签 / 自测
+- `playlist_import.py` — 四大平台歌单适配器（扫码 / 链接导入）/ 本地歌单库 / 曲库匹配
+- `smoke_custom.py` — 自定义功能冒烟测试（皮肤 / 缓存 / 浮层）
+- `smoke_custom2.py` — 缓存右键删除 + 歌单导入（含折叠 / 扫码 / Cookie 登录）冒烟测试
+- `smoke_test.py` — GUI 冒烟测试；`test_core.py` — 核心逻辑测试
+- `build_exe.bat` — Windows 打包脚本；`build_mac.sh` — macOS 构建脚本
 
 ## 🙏 致谢与许可证
 
-- 原作者：杨家三郎（麦动开发者）
-- 原项目：[GitHub](https://github.com/ktv668899/maidong-ktv) · [Gitee](https://gitee.com/weishilong/maidong-ktv)
-- 许可证：见 [LICENSE.txt](LICENSE.txt)（衍生版须继续免费、开源、禁止商用，并注明原作者）
+- **原作者**：杨家三郎（麦动开发者）
+- **原项目（安卓开源版）**：[GitHub](https://github.com/ktv668899/maidong-ktv) · [Gitee](https://gitee.com/weishilong/maidong-ktv)
+- **麦动KTV 桌面版（Windows / macOS 衍生版）**：[jj5437-commits/maidong-ktv-windows](https://github.com/jj5437-commits/maidong-ktv-windows)
+- **本修改版**：宅家KTV by沈七（在桌面版 v1.5.7 基础上做自定义增强，仅个人学习与非商用）
+- **许可证**：见 [LICENSE.txt](LICENSE.txt)（衍生版须继续免费、开源、禁止商用，并注明原作者）

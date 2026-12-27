@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 构建产物 / 中间文件
+build/
+dist/
+*.spec
+
+# 本地二进制依赖（按原项目约定不入库，构建前自行放到源码目录，见 README）
+mpv-2.dll
+libmpv-2.dll
+icon.png
+icon.ico
+bundled_dlls/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

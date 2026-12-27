@@ -716,6 +716,211 @@ def main():
     check(not any(c[0] == "warning" for c in FakeMB.calls), "Cookie 登录成功不弹错误框")
     win.QMessageBox = orig_qmb
 
+    # ============================================================
+    print("\n== 5. QQ音乐 / 汽水音乐 扫码登录修复 ==", flush=True)
+
+    class _FakeResp:
+        def __init__(self, text="", content=None, headers=None, cookies=None, json_data=None):
+            self.text = text
+            self.content = content if content is not None else text.encode("utf-8")
+            self.headers = headers or {}
+            self.cookies = cookies or {}
+            self._json = json_data
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("not json")
+            return self._json
+
+    class _FakeJar(dict):
+        def get_dict(self):
+            return dict(self)
+
+    class _FakeSess:
+        def __init__(self):
+            self.cookies = _FakeJar()
+            self.calls = []
+            self.handlers = {}
+
+        def _do(self, method, url, kw):
+            self.calls.append((method, url, kw))
+            for k, v in self.handlers.items():
+                if k in url:
+                    return v(kw, self) if callable(v) else v
+            raise AssertionError("unexpected %s %s" % (method, url))
+
+        def get(self, url, **kw):
+            return self._do("GET", url, kw)
+
+        def post(self, url, **kw):
+            return self._do("POST", url, kw)
+
+    # ---- QQ：qr_start 先拿 pt_login_sig；轮询带 login_sig；67/65/66 分支 ----
+    sq = _FakeSess()
+
+    def _h_xlogin(kw, s):
+        s.cookies["pt_login_sig"] = "SIG_ABC"
+        return _FakeResp("html")
+
+    def _h_qrshow(kw, s):
+        return _FakeResp(content=b"\x89PNG\r\n\x1a\nfakepng", cookies={"qrsig": "QRSIG_XYZ"})
+
+    sq.handlers["xlogin"] = _h_xlogin
+    sq.handlers["ptqrshow"] = _h_qrshow
+    qa = plimport.QQAdapter()
+    _orig_ns = plimport._new_session
+    plimport._new_session = lambda *a, **k: sq
+    try:
+        qres = qa.qr_start()
+    finally:
+        plimport._new_session = _orig_ns
+    check(qres["state"].get("login_sig") == "SIG_ABC" and qres["state"].get("ptqrtoken") == plimport._hash33("QRSIG_XYZ"),
+          f"QQ 取码前先访问 xlogin 拿到 pt_login_sig: {sorted(qres['state'].keys())}")
+    check(sq.calls[0][0] == "GET" and "xlogin" in sq.calls[0][1], "QQ 第一个请求是 xlogin 页面")
+
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('67','0','','0','二维码已失效。', '')")
+    r67 = qa.qr_poll(qa._qr_s and qres["state"])
+    check(r67["status"] == "expired" and "刷新二维码" in r67["message"], f"QQ 67 → 二维码失效提示: {r67['message']}")
+    poll_params = [c for c in sq.calls if "ptqrlogin" in c[1]][-1][2].get("params") or {}
+    check(poll_params.get("login_sig") == "SIG_ABC", f"QQ 轮询携带 login_sig: {poll_params.get('login_sig')}")
+
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('66','0','','0','二维码未失效。', '')")
+    check(qa.qr_poll(qres["state"])["status"] == "waiting", "QQ 66 → 等待扫码")
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('65','0','','0','二维码认证中。', '')")
+    r65 = qa.qr_poll(qres["state"])
+    check(r65["status"] == "scanned" and "确认登录" in r65["message"], f"QQ 65 → 已扫码待确认: {r65['message']}")
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('68','0','','0','用户取消登录。', '')")
+    check(qa.qr_poll(qres["state"])["status"] == "canceled", "QQ 68 → 用户取消")
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('99','0','','0','系统繁忙', '')")
+    r99 = qa.qr_poll(qres["state"])
+    check(r99["status"] == "error" and "系统繁忙" in r99["message"], f"QQ 其它返回码不再装等待: {r99['message']}")
+
+    def _qq_sess(login_json, extra_cookies=None):
+        s = _FakeSess()
+        s.cookies.update({"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
+        s.handlers["check_url"] = _FakeResp(cookies={"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
+        s.handlers["oauth2.0/authorize"] = _FakeResp(
+            headers={"Location": "https://y.qq.com/portal/wx_redirect.html?code=CODE1&state=state"})
+
+        def _h_login(kw, s2):
+            if extra_cookies:
+                s2.cookies.update(extra_cookies)
+            return _FakeResp(json_data=login_json)
+
+        s.handlers["musicu.fcg"] = _h_login
+        return s
+
+    _qq_args = ["0", "0", "https://check_url", "0", "登录成功", "小明"]
+    sf = _qq_sess({"code": 0, "req": {"code": -1000, "message": "登录设备数量已达上限，请先移除其他设备"}})
+    try:
+        qa2 = plimport.QQAdapter()
+        qa2._finish_login(sf, _qq_args, "小明")
+        check(False, "QQLogin 返回失败码应报错")
+    except plimport.ImportError_ as e:
+        check("设备" in str(e) and "移除旧设备" in str(e), f"QQ 设备超限给出明确原因与处理建议: {e}")
+    sf2 = _qq_sess({"code": 0, "req": {"code": 0}})
+    try:
+        qa2._finish_login(sf2, _qq_args, "小明")
+        check(False, "QQLogin 成功但没拿到音乐 Cookie 应报错")
+    except plimport.ImportError_ as e:
+        check("登录 Cookie" in str(e), f"QQ 未换到音乐登录态时明确报错: {e}")
+    sf3 = _qq_sess({"code": 0, "req": {"code": 0}}, {"qm_keyst": "QKEY_1"})
+    qok = qa2._finish_login(sf3, _qq_args, "小明")
+    qacc = qok.get("account") or {}
+    check(qok["status"] == "confirmed" and qacc.get("uid") == "123456" and qacc.get("nickname") == "小明"
+          and "qm_keyst=QKEY_1" in (qacc.get("token") or ""),
+          f"QQ 登录成功识别 qm_keyst 并带回账号: uid={qacc.get('uid')}")
+
+    # ---- 汽水音乐：二维码改为 scan_login 页 + 轮询新状态/错误码 ----
+    class _FakeQSess(_FakeSess):
+        pass
+
+    def _qs_adapter(payload, set_cookie="", jar_cookies=None, sc_status=None):
+        a = plimport.QishuiAdapter()
+        s = _FakeQSess()
+        if jar_cookies:
+            s.cookies.update(jar_cookies)
+        s.handlers["check_qrconnect"] = _FakeResp(json_data=payload, headers={"set-cookie": set_cookie})
+        a._qr_s = s
+        a._me = lambda cookie: {"platform": "qishui", "uid": "9", "nickname": "汽水测试",
+                                "token": cookie, "extra": {}}
+        return a
+
+    a2046 = _qs_adapter({"data": {"error_code": 2046, "status": "new", "description": "需要二次验证"}})
+    r2046 = a2046.qr_poll({"token": "t1"})
+    check(r2046["status"] == "error" and "2046" in r2046["message"] and "歌单" in r2046["message"],
+          f"汽水 2046 → 明确提示二次验证并用分享链接: {r2046['message'][:40]}…")
+    a2156 = _qs_adapter({"data": {"error_code": 2156, "status": "new", "description": "系统繁忙"}})
+    r2156 = a2156.qr_poll({"token": "t1"})
+    check(r2156["status"] == "error" and "2156" in r2156["message"] and "系统繁忙" in r2156["message"],
+          f"汽水 2156 → 明确报错: {r2156['message'][:40]}…")
+    anew = _qs_adapter({"data": {"error_code": 0, "status": "new"}})
+    check(anew.qr_poll({"token": "t1"})["status"] == "waiting", "汽水 new → 等待扫码")
+    acool = _qs_adapter({"data": {"error_code": 7, "status": "new"}})
+    check(acool.qr_poll({"token": "t1"})["status"] == "waiting", "汽水限流错误码 7 → 继续等待（不误报失败）")
+    ascan = _qs_adapter({"data": {"error_code": 0, "status": "scanned"}})
+    rscan = ascan.qr_poll({"token": "t1"})
+    check(rscan["status"] == "scanned" and "确认登录" in rscan["message"], "汽水 scanned → 已扫码待确认")
+    aconf_no = _qs_adapter({"data": {"error_code": 0, "status": "confirmed"}})
+    rcn = aconf_no.qr_poll({"token": "t1"})
+    check(rcn["status"] == "error" and "没拿到登录凭据" in rcn["message"], "汽水 confirmed 但无 sessionid → 明确报错")
+    aconf = _qs_adapter({"data": {"error_code": 0, "status": "confirmed",
+                                  "session_cookie": "sessionid=SID_1; sessionid_ss=SID_1; sid_guard=G1"}},
+                        jar_cookies={"passport_csrf_token": "CSRF1"})
+    rcf = aconf.qr_poll({"token": "t1"})
+    acc_qs = rcf.get("account") or {}
+    tok_qs = acc_qs.get("token") or ""
+    check(rcf["status"] == "confirmed" and "sessionid=SID_1" in tok_qs and "sid_guard=G1" in tok_qs
+          and "passport_csrf_token=CSRF1" in tok_qs,
+          f"汽水 confirmed：从 session_cookie 收割多条登录 Cookie: {tok_qs[:60]}")
+    aconf_hdr = _qs_adapter({"data": {"error_code": 0, "status": "3"}},
+                            set_cookie="sessionid=SID_H; Path=/; HttpOnly")
+    rch = aconf_hdr.qr_poll({"token": "t1"})
+    check(rch["status"] == "confirmed" and "sessionid=SID_H" in ((rch.get("account") or {}).get("token") or ""),
+          "汽水 status=3 + Set-Cookie sessionid → 登录成功")
+
+    # 汽水二维码内容：是 scan_login 页，且提示指向汽水音乐 App 扫一扫
+    sqs = _FakeQSess()
+    sqs.handlers["get_qrcode"] = _FakeResp(json_data={"data": {
+        "token": "TOK9", "qrcode": "data:image/png;base64,AAAA",
+        "qrcode_index_url": "https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=TOK9"}})
+    aqs = plimport.QishuiAdapter()
+    aqs._qr_s = sqs
+    _cap = {}
+    _orig_make = plimport.make_qr_png
+
+    def _cap_make(text, **kw):
+        _cap["text"] = text
+        return _orig_make(text, **kw)
+
+    plimport.make_qr_png = _cap_make
+    _orig_ns2 = plimport._new_session
+    plimport._new_session = lambda *a, **k: sqs
+    try:
+        qres2 = aqs.qr_start()
+    finally:
+        plimport.make_qr_png = _orig_make
+        plimport._new_session = _orig_ns2
+    ctext = _cap.get("text", "")
+    check(qres2["png"][:8] == b"\x89PNG\r\n\x1a\n" and qres2["state"].get("token") == "TOK9",
+          f"汽水二维码本地重新生成（PNG {len(qres2['png'])} 字节）")
+    check(ctext.startswith("https://bff-pc.qishui.com/light/invoke/scan_login?") and "token=TOK9" in ctext
+          and "os=Windows" in ctext,
+          f"汽水二维码内容为 scan_login 页（不是已废弃的 sdk-next）: {ctext[:72]}…")
+    check("汽水音乐" in qres2["hint"] and "扫一扫" in qres2["hint"] and "抖音" in qres2["hint"],
+          f"汽水扫码提示指向汽水音乐 App: {qres2['hint'][:36]}…")
+
+    # 弹窗：小尺寸二维码被整数倍放大
+    dlg_tiny = win.QRLoginDialog(plimport.new_qr_session("qq"), "qq", window)
+    dlg_tiny.isVisible = lambda: True
+    tiny_png = plimport.make_qr_png("hi", box_size=1, border=1)
+    dlg_tiny._state = {"t": 1}
+    dlg_tiny._on_qr_ready({"png": tiny_png, "state": {"t": 1}, "hint": "h"})
+    pm_tiny = dlg_tiny.lbl_qr.pixmap()
+    tw = pm_tiny.width() if pm_tiny is not None else 0
+    check(tw > 60 and tw == pm_tiny.height(), f"小二维码整数倍放大显示: {tw}px")
+    dlg_tiny._stop()
+
     # 关窗清理
     window.close()
     spin(app, 0.3)

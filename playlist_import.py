@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import zlib
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import requests
 
@@ -512,6 +512,20 @@ class QQAdapter:
     def qr_start(self):
         s = _new_session()
         self._qr_s = s
+        # 与真实浏览器一致：先访问 xlogin，拿到 pt_login_sig / uikey 等会话 Cookie 再取二维码。
+        # 少了这一步，ptqrlogin 在某些账号/网络下会直接返回 67（二维码已失效）。
+        login_sig = ""
+        try:
+            s.get("https://xui.ptlogin2.qq.com/cgi-bin/xlogin", params={
+                "appid": "716027609", "daid": "383", "style": "35",
+                "hide_title_bar": "1", "hide_border": "1", "target": "self",
+                "border_radius": "1", "pt_3rd_aid": "100497308",
+                "s_url": "https://graph.qq.com/oauth2.0/login_jump",
+                "from_ptlogin": "1",
+            }, headers={"Referer": "https://y.qq.com/"}, timeout=15)
+            login_sig = s.cookies.get("pt_login_sig", "") or ""
+        except Exception:
+            login_sig = ""
         r = s.get("https://ssl.ptlogin2.qq.com/ptqrshow", params={
             "appid": "716027609", "e": "2", "l": "M", "s": "3", "d": "72", "v": "4",
             "t": f"{random.random():.16f}", "daid": "383", "pt_3rd_aid": "100497308",
@@ -520,8 +534,9 @@ class QQAdapter:
         qrsig = _cookie_val(r, "qrsig")
         if not r.content or not qrsig:
             raise ImportError_("获取 QQ 音乐登录二维码失败，请检查网络后重试")
-        return {"png": r.content, "state": {"qrsig": qrsig, "ptqrtoken": _hash33(qrsig)},
-                "hint": "请用手机 QQ 或 QQ音乐 扫一扫，扫描上方二维码并确认登录"}
+        return {"png": r.content, "state": {"qrsig": qrsig, "ptqrtoken": _hash33(qrsig),
+                                            "login_sig": login_sig},
+                "hint": "请用手机 QQ 扫一扫（QQ音乐 App 也可）扫描上方二维码并确认登录；二维码 2 分钟内有效"}
 
     def qr_poll(self, state):
         s = self._qr_s or _new_session()
@@ -531,7 +546,8 @@ class QQAdapter:
             "ptqrtoken": state.get("ptqrtoken") or _hash33(qrsig),
             "ptredirect": "0", "h": "1", "t": "1", "g": "1", "from_ui": "1",
             "ptlang": "2052", "action": f"0-0-{int(time.time() * 1000)}",
-            "js_ver": "23111510", "js_type": "1", "login_sig": "",
+            "js_ver": "23111510", "js_type": "1",
+            "login_sig": state.get("login_sig") or s.cookies.get("pt_login_sig", "") or "",
             "pt_uistyle": "40", "aid": "716027609", "daid": "383",
             "pt_3rd_aid": "100497308",
             "o1vId": "3674fc47871e9c407d8838690b355408", "pt_js_version": "v1.48.1",
@@ -540,20 +556,23 @@ class QQAdapter:
                   headers={"Referer": "https://xui.ptlogin2.qq.com/"}, timeout=15)
         args = _ptuicb_args(r.text)
         if not args:
+            txt = (r.text or "").strip()
+            if txt and ("登录" in txt or "二维码" in txt):
+                return {"status": "error", "message": f"QQ 登录服务返回异常：{txt[:80]}"}
             return {"status": "waiting", "message": "等待扫码…"}
         code = args[0]
         msg = args[4] if len(args) > 4 else ""
         nick = args[5] if len(args) > 5 else ""
         if code == "66":
-            return {"status": "waiting", "message": "等待扫码…"}
+            return {"status": "waiting", "message": "等待扫码…（二维码 2 分钟内有效）"}
         if code == "65":
-            return {"status": "scanned", "message": "已扫码，请在手机上确认登录"}
+            return {"status": "scanned", "message": "已扫码，请在手机 QQ 上点「确认登录」"}
         if code == "67":
-            return {"status": "expired", "message": "二维码已失效，请点击「刷新二维码」"}
+            return {"status": "expired", "message": "二维码已失效（可能超过 2 分钟未扫），请点击「刷新二维码」"}
         if code == "68":
             return {"status": "canceled", "message": "已取消登录，可重新扫码"}
         if code != "0":
-            return {"status": "waiting", "message": msg or "等待扫码…"}
+            return {"status": "error", "message": f"QQ 登录未通过：{msg or ('返回码 ' + code)}"}
         return self._finish_login(s, args, nick)
 
     def _finish_login(self, s, args, nick):
@@ -595,10 +614,35 @@ class QQAdapter:
             "Content-Type": "application/x-www-form-urlencoded",
             "Referer": "https://y.qq.com/",
         }, timeout=15)
-        cookies = {k: v for k, v in s.cookies.get_dict().items()}
-        if not cookies:
+        # 解析 QQLogin 结果：设备数超限 / 风控被拒时，这里给出明确原因（而不是当成成功）
+        try:
+            d4 = _resp_json(r4)
+        except Exception:
+            d4 = {}
+        req4 = d4.get("req") if isinstance(d4, dict) else None
+        rc = None
+        rmsg = ""
+        if isinstance(req4, dict):
+            rc = req4.get("code")
+            rmsg = req4.get("message") or req4.get("msg") or ""
+        if rc is None and isinstance(d4, dict):
+            rc = d4.get("code")
+            rmsg = rmsg or d4.get("message") or d4.get("msg") or ""
+        jar = s.cookies.get_dict()
+        got_key = any(jar.get(k) for k in ("qm_keyst", "qqmusic_key", "musicid", "euin"))
+        if rc not in (0, None) or (rc is None and not got_key):
+            low = (rmsg or "").lower()
+            hint = ""
+            if any(w in low for w in ("device", "limit")) or "设备" in (rmsg or ""):
+                hint = "（QQ音乐登录设备数已达上限：可在手机 QQ音乐 → 设置 → 设备管理 里移除旧设备后重试）"
+            detail = rmsg or (f"返回码 {rc}" if rc is not None else "未返回登录凭据")
+            raise ImportError_(f"QQ音乐登录被拒绝：{detail}{hint}")
+        if not jar:
             raise ImportError_("QQ 音乐登录态换取失败，请重新扫码")
-        cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        if not got_key:
+            # 没拿到 QQ音乐 登录 Cookie，说明只是完成了 QQ 授权但没换到音乐登录态
+            raise ImportError_("QQ音乐登录状态换取失败（没拿到登录 Cookie），请重试；若手机提示设备超限，请先在 QQ音乐 里清理登录设备")
+        cookie_str = "; ".join(f"{k}={v}" for k, v in jar.items())
         return {"status": "confirmed", "account": {
             "platform": "qq", "uid": uid,
             "nickname": nick or f"QQ音乐用户{uid}",
@@ -1089,11 +1133,15 @@ class QishuiAdapter:
         d = _resp_json(r)
         data = d.get("data") or {}
         token = data.get("token")
-        qr = data.get("qrcode")
-        if not token or not qr:
+        if not token:
             raise ImportError_("获取汽水音乐登录二维码失败，请检查网络后重试")
-        return {"png": _png_from_data_url(qr), "state": {"token": token},
-                "hint": "请用【抖音】App 扫一扫登录（汽水音乐使用抖音账号）"}
+        # 不要用接口返回的 qrcode 图（内容指向已废弃的 sdk-next 页，扫码会 404）：
+        # 官方 PC 客户端 3.7+ 的二维码内容是 light/invoke/scan_login 页面，且必须用「汽水音乐」App 的扫一扫。
+        scan_url = "https://bff-pc.qishui.com/light/invoke/scan_login?" + urlencode({
+            "token": token, "os": "Windows", "computer_name": "Windows-PC",
+        })
+        return {"png": make_qr_png(scan_url, box_size=5, border=3), "state": {"token": token},
+                "hint": "请用【汽水音乐】App 扫码：打开 App → 右上角搜索 → 点搜索框右侧「扫一扫」并确认登录（抖音 App 的扫一扫无效）"}
 
     def qr_poll(self, state):
         s = self._qr_s or _new_session()
@@ -1111,21 +1159,57 @@ class QishuiAdapter:
                             "Content-Type": "application/x-www-form-urlencoded"}, timeout=15)
         d = _resp_json(r)
         data = d.get("data") or {}
+        # 错误码可能在外层（message=error）或 data 层
+        err_code = data.get("error_code")
+        if err_code in (None, ""):
+            err_code = d.get("error_code")
+        try:
+            err_code = int(err_code or 0)
+        except (TypeError, ValueError):
+            err_code = 0
         st = str(data.get("status") or "").lower()
-        sessionid = _cookie_val(r, "sessionid") or _cookie_from_header(r.headers.get("set-cookie", ""), "sessionid")
+        desc = str(data.get("description") or (d.get("message") if d.get("message") not in (None, "", "success") else "") or "")
+        # 收集登录 Cookie：会话 jar + 响应体里的 session_cookie + Set-Cookie 的 sessionid 系
+        cookie_map = dict(s.cookies.get_dict())
+        sc_body = data.get("session_cookie") or data.get("cookie") or ""
+        if isinstance(sc_body, str) and sc_body:
+            for part in sc_body.split(";"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    if k.strip():
+                        cookie_map[k.strip()] = v.strip()
+        sc_hdr = r.headers.get("set-cookie", "") or ""
+        for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"):
+            val = _cookie_val(r, nm) or _cookie_from_header(sc_hdr, nm)
+            if val:
+                cookie_map[nm] = val
+        has_sid = any(cookie_map.get(nm) for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"))
+
+        if err_code == 2046:
+            return {"status": "error", "message": "汽水音乐要求二次身份验证（2046），当前无法完成扫码登录；请改用「导入歌单」粘贴歌单分享链接"}
+        if err_code == 2156:
+            return {"status": "error", "message": f"汽水音乐安全校验未通过（错误码 2156 {desc}）。可稍后重试，或改用「导入歌单」粘贴歌单分享链接"}
         if st in ("scanned", "2", "scanned_waiting_confirm"):
-            return {"status": "scanned", "message": "已扫码，请在手机上确认登录"}
-        if st in ("expired", "4"):
+            return {"status": "scanned", "message": "已扫码，请在汽水音乐 App 上点「确认登录」"}
+        if st in ("expired", "expire", "timeout", "4") or err_code == 2:
             return {"status": "expired", "message": "二维码已失效，请点击「刷新二维码」"}
         if st in ("canceled", "cancelled", "refused", "5"):
             return {"status": "canceled", "message": "已取消登录，可重新扫码"}
-        confirmed = st in ("confirmed", "3", "success", "ok", "confirmed_waiting") or bool(sessionid)
+        confirmed = (
+            st in ("confirmed", "3", "success", "ok", "logged_in")
+            or bool(data.get("logged_in"))
+            or bool(sc_body)
+            or (has_sid and st not in ("new", "1", ""))
+        )
         if confirmed:
-            if not sessionid:
-                raise ImportError_("汽水音乐登录成功但没取到登录凭据，请重试")
-            cookie = f"sessionid={sessionid}"
+            if not has_sid:
+                return {"status": "error", "message": "汽水音乐已确认登录，但没拿到登录凭据（可能被风控），请重试或改用歌单分享链接导入"}
+            cookie = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
             acct = self._me(cookie)
             return {"status": "confirmed", "account": acct}
+        if err_code not in (0, 7):  # 7 是限流冷却，按等待处理
+            tail = f"：{desc}" if desc else ""
+            return {"status": "error", "message": f"汽水音乐登录失败（错误码 {err_code}{tail}）"}
         return {"status": "waiting", "message": "等待扫码…"}
 
     def _me(self, cookie):

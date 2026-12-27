@@ -1629,10 +1629,14 @@ class QRLoginDialog(QDialog):
         pm = QPixmap()
         pm.loadFromData(res.get("png") or b"")
         if not pm.isNull():
-            # v1.6.1：二维码按整数像素显示（能放下就不缩放；过大用最近邻缩小），
-            # 避免平滑插值把二维码方块糊掉导致手机扫不出来。
+            # v1.6.2：小尺寸二维码（如 QQ 只有 123px）按整数倍最近邻放大，避免手机扫不出；
+            # 过大则最近邻缩小，始终保持方块锐利。
             lw = self.lbl_qr.width() - 8
-            if pm.width() > lw:
+            if pm.width() <= lw:
+                k = max(1, lw // pm.width())
+                if k > 1:
+                    pm = pm.scaled(pm.width() * k, pm.height() * k, Qt.KeepAspectRatio, Qt.FastTransformation)
+            else:
                 pm = pm.scaled(lw, lw, Qt.KeepAspectRatio, Qt.FastTransformation)
             self.lbl_qr.setPixmap(pm)
             self.lbl_qr.setStyleSheet("background:#ffffff; border-radius:12px;")

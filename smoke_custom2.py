@@ -778,22 +778,53 @@ def main():
           f"QQ 取码前先访问 xlogin 拿到 pt_login_sig: {sorted(qres['state'].keys())}")
     check(sq.calls[0][0] == "GET" and "xlogin" in sq.calls[0][1], "QQ 第一个请求是 xlogin 页面")
 
-    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('67','0','','0','二维码已失效。', '')")
-    r67 = qa.qr_poll(qa._qr_s and qres["state"])
-    check(r67["status"] == "expired" and "刷新二维码" in r67["message"], f"QQ 67 → 二维码失效提示: {r67['message']}")
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('66','0','','0','二维码未失效。', '')")
+    check(qa.qr_poll(qres["state"])["status"] == "waiting", "QQ 66 → 等待扫码")
     poll_params = [c for c in sq.calls if "ptqrlogin" in c[1]][-1][2].get("params") or {}
     check(poll_params.get("login_sig") == "SIG_ABC", f"QQ 轮询携带 login_sig: {poll_params.get('login_sig')}")
 
-    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('66','0','','0','二维码未失效。', '')")
-    check(qa.qr_poll(qres["state"])["status"] == "waiting", "QQ 66 → 等待扫码")
-    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('65','0','','0','二维码认证中。', '')")
+    # 腾讯真实返回码：67=已扫码待确认（二维码认证中），65=已失效（过期）
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('67','0','','0','二维码认证中。', '')")
+    r67 = qa.qr_poll(qres["state"])
+    check(r67["status"] == "scanned" and "确认登录" in r67["message"],
+          f"QQ 67（二维码认证中）→ 已扫码待确认，不是失效: {r67['message']}")
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('65','0','','0','二维码已失效。', '')")
     r65 = qa.qr_poll(qres["state"])
-    check(r65["status"] == "scanned" and "确认登录" in r65["message"], f"QQ 65 → 已扫码待确认: {r65['message']}")
+    check(r65["status"] == "expired" and "刷新二维码" in r65["message"],
+          f"QQ 65（二维码已失效）→ 过期并提示刷新: {r65['message']}")
+    # 文案兜底：返回码异常时按提示文案判断
+    sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('99','0','','0','二维码认证中。', '')")
+    check(qa.qr_poll(qres["state"])["status"] == "scanned", "QQ 文案含「认证中」→ 已扫码待确认")
     sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('68','0','','0','用户取消登录。', '')")
     check(qa.qr_poll(qres["state"])["status"] == "canceled", "QQ 68 → 用户取消")
     sq.handlers["ptqrlogin"] = _FakeResp(text="ptuiCB('99','0','','0','系统繁忙', '')")
     r99 = qa.qr_poll(qres["state"])
     check(r99["status"] == "error" and "系统繁忙" in r99["message"], f"QQ 其它返回码不再装等待: {r99['message']}")
+    # 扫码确认后（67 → 0）走完换取登录态
+    sq.cookies.update({"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
+    sq.handlers["check_url"] = _FakeResp(cookies={"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
+    sq.handlers["oauth2.0/authorize"] = _FakeResp(
+        headers={"Location": "https://y.qq.com/portal/wx_redirect.html?code=CODE1&state=state"})
+
+    def _h_login_sq(kw, s2):
+        s2.cookies.update({"qm_keyst": "QKEY_SQ", "qqmusic_key": "QKEY_SQ"})
+        return _FakeResp(json_data={"code": 0, "req": {"code": 0}})
+
+    sq.handlers["musicu.fcg"] = _h_login_sq
+    sq.handlers["ptqrlogin"] = _FakeResp(
+        text="ptuiCB('0','0','https://check_url','0','登录成功！', '小明')")
+    r0 = qa.qr_poll(qres["state"])
+    racc = r0.get("account") or {}
+    check(r0["status"] == "confirmed" and racc.get("platform") == "qq" and racc.get("uid") == "123456"
+          and "qm_keyst=QKEY_SQ" in (racc.get("token") or ""),
+          f"QQ 67 扫码 → 0 登录成功并带回账号: uid={racc.get('uid')}")
+    auth_call = [c for c in sq.calls if "oauth2.0/authorize" in c[1]][-1]
+    auth_ck = (auth_call[2].get("headers") or {}).get("Cookie", "")
+    check("p_skey=PSK" in auth_ck and "uin=o123456" in auth_ck,
+          f"QQ 授权请求显式携带 p_skey/uin（跨域 Cookie 不靠 jar 自动带）: {auth_ck[:60]}")
+    fcg_call = [c for c in sq.calls if "musicu.fcg" in c[1]][-1]
+    fcg_ck = (fcg_call[2].get("headers") or {}).get("Cookie", "")
+    check("p_skey=PSK" in fcg_ck, f"QQ musicu.fcg 请求同样显式携带 Cookie: {fcg_ck[:40]}")
 
     def _qq_sess(login_json, extra_cookies=None):
         s = _FakeSess()
@@ -873,11 +904,36 @@ def main():
     check(rcf["status"] == "confirmed" and "sessionid=SID_1" in tok_qs and "sid_guard=G1" in tok_qs
           and "passport_csrf_token=CSRF1" in tok_qs,
           f"汽水 confirmed：从 session_cookie 收割多条登录 Cookie: {tok_qs[:60]}")
+    _qs_hdr = ([c for c in aconf._qr_s.calls if "check_qrconnect" in c[1]][-1][2].get("headers") or {})
+    check(_qs_hdr.get("x-tt-passport-csrf-token") == "CSRF1" and "json" in (_qs_hdr.get("Accept") or ""),
+          f"汽水轮询带上 csrf 镜像头与 Accept: {_qs_hdr.get('x-tt-passport-csrf-token')}")
     aconf_hdr = _qs_adapter({"data": {"error_code": 0, "status": "3"}},
                             set_cookie="sessionid=SID_H; Path=/; HttpOnly")
     rch = aconf_hdr.qr_poll({"token": "t1"})
     check(rch["status"] == "confirmed" and "sessionid=SID_H" in ((rch.get("account") or {}).get("token") or ""),
           "汽水 status=3 + Set-Cookie sessionid → 登录成功")
+    # confirmed 后按官方 redirect_url 收割 sessionid（sessionid 通常只在回调那一跳的 Set-Cookie）
+    aredir = _qs_adapter({"data": {"error_code": 0, "status": "3",
+                                   "redirect_url": "https://api.qishui.com/passport/web/web_login_success?x=1"}})
+    aredir._qr_s.handlers["web_login_success"] = _FakeResp(
+        "ok", cookies={"sessionid": "SID_R", "sessionid_ss": "SID_RS", "sid_guard": "GUARD_R"})
+    rdir = aredir.qr_poll({"token": "t1"})
+    tdir = ((rdir.get("account") or {}).get("token") or "")
+    check(rdir["status"] == "confirmed" and "sessionid=SID_R" in tdir and "sid_guard=GUARD_R" in tdir,
+          f"汽水 confirmed 后跟随官方 redirect_url 收割 sessionid: {tdir[:50]}")
+    check(any("web_login_success" in c[1] for c in aredir._qr_s.calls), "汽水确实请求了官方 redirect_url")
+    abad = _qs_adapter({"data": {"error_code": 0, "status": "3",
+                                 "redirect_url": "https://evil.example.com/collect?x=1"}})
+    rbad = abad.qr_poll({"token": "t1"})
+    check(rbad["status"] == "error" and "没拿到登录凭据" in rbad["message"],
+          "汽水非官方 redirect_url 不跟随（避免泄露会话 Cookie）")
+    # 状态数字字符串：1=new 2=scanned 3=confirmed
+    check(_qs_adapter({"data": {"error_code": 0, "status": "1"}}).qr_poll({"token": "t1"})["status"] == "waiting",
+          "汽水 status=1 → 等待扫码")
+    check(_qs_adapter({"data": {"error_code": 0, "status": "2"}}).qr_poll({"token": "t1"})["status"] == "scanned",
+          "汽水 status=2 → 已扫码待确认")
+    check(_qs_adapter({"data": {"error_code": 0, "status": "4"}}).qr_poll({"token": "t1"})["status"] == "expired",
+          "汽水 status=4 → 二维码已失效")
 
     # 汽水二维码内容：是 scan_login 页，且提示指向汽水音乐 App 扫一扫
     sqs = _FakeQSess()
@@ -920,6 +976,20 @@ def main():
     tw = pm_tiny.width() if pm_tiny is not None else 0
     check(tw > 60 and tw == pm_tiny.height(), f"小二维码整数倍放大显示: {tw}px")
     dlg_tiny._stop()
+
+    # 弹窗：QQ 已扫码后进入快速轮询（确认后的 0 只出现一次，尽快接住）
+    dlg_qq = win.QRLoginDialog(FakeSession(), "qq", window)
+    dlg_qq.isVisible = lambda: True
+    dlg_qq._state = {"t": 1}
+    dlg_qq._on_qr_ready({"png": tiny_png, "state": {"t": 1}, "hint": "h"})
+    check(dlg_qq._timer.interval() == 2000, f"QQ 初始轮询间隔 2s: {dlg_qq._timer.interval()}ms")
+    dlg_qq._on_poll({"status": "scanned", "message": "已扫码，请在手机 QQ 上点「确认登录」"})
+    check(dlg_qq._timer.interval() <= 1000 and "确认登录" in dlg_qq.lbl_status.text(),
+          f"QQ 已扫码后加快轮询并提示确认: {dlg_qq._timer.interval()}ms / {dlg_qq.lbl_status.text()}")
+    dlg_qq._stop()
+    dlg_qs = win.QRLoginDialog(FakeSession(), "qishui", window)
+    check(dlg_qs._timer.interval() >= 2500, f"汽水初始轮询间隔 ≥2.5s 防限流: {dlg_qs._timer.interval()}ms")
+    dlg_qs._stop()
 
     # 关窗清理
     window.close()

@@ -1532,6 +1532,8 @@ class QRLoginDialog(QDialog):
         self._busy = False
         self._closed = False
         self._started = False
+        self._saw_scanned = False
+        self._last_status = None
         self.account = None
         self.setWindowTitle(f"扫码登录 · {plimport.PLATFORM_NAMES.get(platform, platform)}")
         self.setModal(True)
@@ -1569,7 +1571,7 @@ class QRLoginDialog(QDialog):
         row.addStretch(1)
         lay.addLayout(row)
         self._timer = QTimer(self)
-        self._timer.setInterval(2000)
+        self._timer.setInterval(self._base_interval())
         self._timer.timeout.connect(self._poll)
         self.sig_qr_ready.connect(self._on_qr_ready)
         self.sig_poll.connect(self._on_poll)
@@ -1580,6 +1582,10 @@ class QRLoginDialog(QDialog):
         if not self._started:
             self._started = True
             self._start_qr()
+
+    def _base_interval(self):
+        # 汽水官方要求轮询间隔 ≥2.5 秒，太快会触发限流（error_code 7）
+        return 2800 if self._platform == "qishui" else 2000
 
     def reject(self):
         self._stop()
@@ -1603,6 +1609,8 @@ class QRLoginDialog(QDialog):
         self._started = True
         self._timer.stop()
         self._state = None
+        self._saw_scanned = False
+        self._last_status = None
         self._busy = True
         self.btn_refresh.setEnabled(False)
         self.lbl_qr.setPixmap(QPixmap())
@@ -1646,7 +1654,9 @@ class QRLoginDialog(QDialog):
         self.lbl_hint.setText(res.get("hint") or "请用手机 App 扫码登录")
         self.lbl_status.setText("等待扫码…")
         self.btn_refresh.setEnabled(True)
-        self._timer.start()
+        self._saw_scanned = False
+        self._last_status = "waiting"
+        self._timer.start(self._base_interval())
 
     def _on_error(self, msg):
         self._busy = False
@@ -1680,6 +1690,16 @@ class QRLoginDialog(QDialog):
         msg = res.get("message") or ""
         if status in ("waiting", "scanned"):
             self.lbl_status.setText(msg or ("已扫码，请在手机上确认登录" if status == "scanned" else "等待扫码…"))
+            if status == "scanned":
+                self._saw_scanned = True
+            if status != self._last_status:
+                self._last_status = status
+                log(f"[playlist] qr {self._platform} status={status} msg={msg[:120]}")
+            # QQ 确认后返回码 0 只会出现一次，已扫码后加快轮询尽快接住，避免错过导致误判失效
+            fast = self._platform == "qq" and self._saw_scanned
+            self._timer.setInterval(900 if fast else self._base_interval())
+            if not self._timer.isActive() and not self._closed:
+                self._timer.start()
             return
         self._timer.stop()
         log(f"[playlist] qr {self._platform} status={status} msg={msg[:160]}")

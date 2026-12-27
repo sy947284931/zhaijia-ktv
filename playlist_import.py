@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import zlib
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 import requests
 
@@ -101,6 +101,48 @@ def _cookie_val(r, name):
 def _cookie_from_header(sc, name):
     m = re.search(r"(?:^|[,\s;])" + re.escape(name) + r"=([^;,\s]+)", sc or "")
     return m.group(1) if m else ""
+
+
+def _parse_set_cookie(sc):
+    """把 Set-Cookie 头解析成 {name: value}（丢弃 Path/Domain 等属性段，空值墓碑忽略）。"""
+    out = {}
+    if not sc:
+        return out
+    for part in re.split(r",(?=\s*[^;,=\s]+=)", sc):
+        first = part.split(";", 1)[0].strip()
+        if "=" not in first:
+            continue
+        k, v = first.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v and k not in out:
+            out[k] = v
+    return out
+
+
+def _resp_cookies(resp):
+    """收集单个响应的 Cookie：Set-Cookie 头 + 响应 cookies 对象。"""
+    out = {}
+    if resp is None:
+        return out
+    try:
+        hdr = resp.headers.get("set-cookie") or ""
+    except Exception:
+        hdr = ""
+    out.update(_parse_set_cookie(hdr))
+    try:
+        ck = resp.cookies
+        if hasattr(ck, "get_dict"):
+            items = ck.get_dict().items()
+        elif hasattr(ck, "items"):
+            items = ck.items()
+        else:
+            items = []
+        for k, v in items:
+            if k and v:
+                out[k] = v
+    except Exception:
+        pass
+    return out
 
 
 def _png_from_data_url(s):
@@ -563,17 +605,24 @@ class QQAdapter:
         code = args[0]
         msg = args[4] if len(args) > 4 else ""
         nick = args[5] if len(args) > 5 else ""
-        if code == "66":
+        # 腾讯 ptqrlogin 返回码语义（不少旧资料写反了，这里以实测 + 官方登录页 JS 为准）：
+        #   66 = 二维码未失效（还没扫）
+        #   67 = 已扫描、等待手机确认（提示「二维码认证中」）——不是失效！
+        #   65 = 二维码已失效（过期）
+        #   68 = 手机端取消 / 拒绝
+        #    0 = 登录成功（只在确认后的那一次轮询出现，第 3 个参数是 check_sig 地址）
+        # 为防返回码口径再变，同时参考提示文案判断（注意「未失效」包含「失效」子串，先判 66）。
+        if code == "0" or "登录成功" in msg:
+            return self._finish_login(s, args, nick)
+        if code == "66" or "未失效" in msg:
             return {"status": "waiting", "message": "等待扫码…（二维码 2 分钟内有效）"}
-        if code == "65":
+        if code == "67" or "认证中" in msg or "已扫描" in msg or "扫描成功" in msg:
             return {"status": "scanned", "message": "已扫码，请在手机 QQ 上点「确认登录」"}
-        if code == "67":
-            return {"status": "expired", "message": "二维码已失效（可能超过 2 分钟未扫），请点击「刷新二维码」"}
-        if code == "68":
+        if code == "65" or ("失效" in msg and "未失效" not in msg):
+            return {"status": "expired", "message": "二维码已失效（超过 2 分钟未确认），请点击「刷新二维码」"}
+        if code == "68" or "取消" in msg or "拒绝" in msg:
             return {"status": "canceled", "message": "已取消登录，可重新扫码"}
-        if code != "0":
-            return {"status": "error", "message": f"QQ 登录未通过：{msg or ('返回码 ' + code)}"}
-        return self._finish_login(s, args, nick)
+        return {"status": "error", "message": f"QQ 登录未通过：{msg or ('返回码 ' + code)}"}
 
     def _finish_login(self, s, args, nick):
         check_url = args[2] if len(args) > 2 else ""
@@ -581,14 +630,33 @@ class QQAdapter:
             raise ImportError_("QQ 登录失败：未返回校验地址")
         r2 = s.get(check_url, allow_redirects=False,
                    headers={"Referer": "https://xui.ptlogin2.qq.com/"}, timeout=15)
-        p_skey = _cookie_val(r2, "p_skey") or s.cookies.get("p_skey") or ""
+        # 全程复用同一会话，并把所有非空 Cookie 汇总成一条显式带上：
+        # check_sig 下发的 p_skey / uin 属于 ptlogin2.qq.com 域，requests 的 CookieJar
+        # 不会把它们自动发给 graph.qq.com / u.y.qq.com；不显式携带就换不到授权码。
+        jar = {}
+
+        def _sync():
+            try:
+                cur = s.cookies.get_dict()
+            except Exception:
+                cur = {}
+            for k, v in (cur or {}).items():
+                if v:
+                    jar[k] = v
+
+        _sync()
+        for k, v in _resp_cookies(r2).items():
+            if v and (k in ("p_skey", "skey", "uin") or not jar.get(k)):
+                jar[k] = v
+        p_skey = jar.get("p_skey") or ""
         if not p_skey:
             raise ImportError_("QQ 登录失败：没取到登录凭据（p_skey），请重试")
         gtk = _gtk(p_skey)
-        uin_raw = s.cookies.get("uin") or _cookie_val(r2, "uin") or _cookie_from_header(r2.headers.get("set-cookie", ""), "uin")
+        uin_raw = jar.get("uin") or ""
         uid = (uin_raw or "").lstrip("o").lstrip("0") or uin_raw or ""
         if not uid:
             raise ImportError_("QQ 登录失败：没取到 QQ 号，请重试")
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
         form = {
             "response_type": "code", "client_id": "100497308",
             "redirect_uri": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
@@ -599,12 +667,14 @@ class QQAdapter:
             "ui": uuid.uuid4().hex.upper(),
         }
         r3 = s.post("https://graph.qq.com/oauth2.0/authorize", data=form, allow_redirects=False,
-                    headers={"Referer": "https://xui.ptlogin2.qq.com/"}, timeout=15)
+                    headers={"Referer": "https://xui.ptlogin2.qq.com/", "Cookie": cookie_hdr}, timeout=15)
         loc = r3.headers.get("Location") or ""
         m = re.search(r"[?&]code=([^&]+)", loc)
         if not m:
             raise ImportError_("QQ 授权未完成：没有取到授权码，请重新扫码")
         code_val = m.group(1)
+        _sync()
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
         body = json.dumps({
             "comm": {"g_tk": gtk, "platform": "yqq", "ct": 24, "cv": 0},
             "req": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
@@ -613,6 +683,7 @@ class QQAdapter:
         r4 = s.post("https://u.y.qq.com/cgi-bin/musicu.fcg", data=body, headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Referer": "https://y.qq.com/",
+            "Cookie": cookie_hdr,
         }, timeout=15)
         # 解析 QQLogin 结果：设备数超限 / 风控被拒时，这里给出明确原因（而不是当成成功）
         try:
@@ -628,8 +699,11 @@ class QQAdapter:
         if rc is None and isinstance(d4, dict):
             rc = d4.get("code")
             rmsg = rmsg or d4.get("message") or d4.get("msg") or ""
-        jar = s.cookies.get_dict()
-        got_key = any(jar.get(k) for k in ("qm_keyst", "qqmusic_key", "musicid", "euin"))
+        _sync()
+        for k, v in _resp_cookies(r4).items():
+            if v:
+                jar[k] = v
+        got_key = any(jar.get(k) for k in ("qm_keyst", "qqmusic_key", "musicid", "euin", "musickey"))
         if rc not in (0, None) or (rc is None and not got_key):
             low = (rmsg or "").lower()
             hint = ""
@@ -642,7 +716,7 @@ class QQAdapter:
         if not got_key:
             # 没拿到 QQ音乐 登录 Cookie，说明只是完成了 QQ 授权但没换到音乐登录态
             raise ImportError_("QQ音乐登录状态换取失败（没拿到登录 Cookie），请重试；若手机提示设备超限，请先在 QQ音乐 里清理登录设备")
-        cookie_str = "; ".join(f"{k}={v}" for k, v in jar.items())
+        cookie_str = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
         return {"status": "confirmed", "account": {
             "platform": "qq", "uid": uid,
             "nickname": nick or f"QQ音乐用户{uid}",
@@ -1154,9 +1228,21 @@ class QishuiAdapter:
             "passport_jssdk_version": "2.4.13", "passport_jssdk_type": "normal",
             "is_from_ttaccountsdk": "1", "aid": "386088", "iid": self._iid,
         }
+        # 会话 Cookie（passport_csrf_token 等）原样带上；官方 PC 客户端还会把
+        # passport_csrf_token 镜像到 x-tt-passport-csrf-token 头，缺了容易被判签名异常。
+        cookie_map = {}
+        try:
+            cookie_map.update({k: v for k, v in (s.cookies.get_dict() or {}).items() if v})
+        except Exception:
+            pass
+        h = {"User-Agent": UA_PC,
+             "Content-Type": "application/x-www-form-urlencoded",
+             "Accept": "application/json, text/javascript"}
+        csrf = cookie_map.get("passport_csrf_token") or cookie_map.get("passport_csrf_token_default") or ""
+        if csrf:
+            h["x-tt-passport-csrf-token"] = csrf
         r = s.post("https://api.qishui.com/passport/web/check_qrconnect/", params=q, data=b,
-                   headers={"User-Agent": UA_PC,
-                            "Content-Type": "application/x-www-form-urlencoded"}, timeout=15)
+                   headers=h, timeout=15)
         d = _resp_json(r)
         data = d.get("data") or {}
         # 错误码可能在外层（message=error）或 data 层
@@ -1170,13 +1256,15 @@ class QishuiAdapter:
         st = str(data.get("status") or "").lower()
         desc = str(data.get("description") or (d.get("message") if d.get("message") not in (None, "", "success") else "") or "")
         # 收集登录 Cookie：会话 jar + 响应体里的 session_cookie + Set-Cookie 的 sessionid 系
-        cookie_map = dict(s.cookies.get_dict())
+        for k, v in _resp_cookies(r).items():
+            if v:
+                cookie_map[k] = v
         sc_body = data.get("session_cookie") or data.get("cookie") or ""
         if isinstance(sc_body, str) and sc_body:
             for part in sc_body.split(";"):
                 if "=" in part:
                     k, v = part.split("=", 1)
-                    if k.strip():
+                    if k.strip() and v.strip():
                         cookie_map[k.strip()] = v.strip()
         sc_hdr = r.headers.get("set-cookie", "") or ""
         for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"):
@@ -1199,18 +1287,63 @@ class QishuiAdapter:
             st in ("confirmed", "3", "success", "ok", "logged_in")
             or bool(data.get("logged_in"))
             or bool(sc_body)
-            or (has_sid and st not in ("new", "1", ""))
         )
         if confirmed:
+            # 兼容：部分版本把 sessionid 直接放在响应体 data.sessionid / data.auth.sessionid
+            auth_d = data.get("auth") if isinstance(data.get("auth"), dict) else {}
+            raw_sid = data.get("sessionid") or auth_d.get("sessionid") or ""
+            if isinstance(raw_sid, str) and raw_sid and "=" not in raw_sid:
+                cookie_map.setdefault("sessionid", raw_sid)
+            # 关键：sessionid 系 Cookie 通常不在响应体里，而是确认回调 redirect_url 那一跳的 Set-Cookie。
+            # 不跟随官方回调域名收割，就会出现「手机显示登录成功，电脑端却拿不到登录态」。
+            redirect_url = str(data.get("redirect_url") or "")
+            if not has_sid and redirect_url:
+                self._harvest_login_cookies(s, redirect_url, cookie_map)
+                has_sid = any(cookie_map.get(nm) for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"))
             if not has_sid:
-                return {"status": "error", "message": "汽水音乐已确认登录，但没拿到登录凭据（可能被风控），请重试或改用歌单分享链接导入"}
-            cookie = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
+                hint = "" if redirect_url else "（平台未返回登录回调地址，可能被风控）"
+                return {"status": "error",
+                        "message": f"汽水音乐已确认登录，但没拿到登录凭据{hint}，请重试或改用歌单分享链接导入"}
+            cookie = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
             acct = self._me(cookie)
             return {"status": "confirmed", "account": acct}
         if err_code not in (0, 7):  # 7 是限流冷却，按等待处理
             tail = f"：{desc}" if desc else ""
             return {"status": "error", "message": f"汽水音乐登录失败（错误码 {err_code}{tail}）"}
         return {"status": "waiting", "message": "等待扫码…"}
+
+    def _harvest_login_cookies(self, s, redirect_url, cookie_map):
+        """确认登录后跟一跳官方 redirect_url，从 Set-Cookie / 会话 jar 收割 sessionid 系 Cookie。"""
+        try:
+            u = urlparse(redirect_url)
+        except Exception:
+            return
+        if u.scheme != "https" or u.hostname not in ("api.qishui.com", "bff-pc.qishui.com"):
+            return  # 只跟官方回调域名，避免把会话凭据发往未知站点
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
+        h = {"User-Agent": UA_PC, "Accept": "application/json, text/javascript",
+             "Referer": "https://www.qishui.com/"}
+        if cookie_str:
+            h["Cookie"] = cookie_str
+        if u.hostname == "api.qishui.com":
+            csrf = cookie_map.get("passport_csrf_token") or cookie_map.get("passport_csrf_token_default") or ""
+            if csrf:
+                h["x-tt-passport-csrf-token"] = csrf
+        try:
+            r = s.get(redirect_url, headers=h, allow_redirects=True, timeout=15)
+        except Exception:
+            return
+        hops = list(getattr(r, "history", None) or []) + [r]
+        for hop in hops:
+            for k, v in _resp_cookies(hop).items():
+                if v:
+                    cookie_map[k] = v
+        try:
+            for k, v in (s.cookies.get_dict() or {}).items():
+                if v:
+                    cookie_map[k] = v
+        except Exception:
+            pass
 
     def _me(self, cookie):
         uid, nick = "", ""

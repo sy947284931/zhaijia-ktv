@@ -6,6 +6,8 @@
 
 基于 [麦动KTV 桌面版](https://github.com/jj5437-commits/maidong-ktv-windows) 修改 · 原作者 [杨家三郎](https://github.com/ktv668899/maidong-ktv)
 
+本仓库：[sy947284931/zhaijia-ktv](https://github.com/sy947284931/zhaijia-ktv)
+
 </div>
 
 > ⚠️ **声明**：本项目是个人学习、非商用的衍生修改版，**完全免费、开源、禁止商用**。
@@ -263,5 +265,5 @@ python -m PyInstaller --noconfirm --onefile --windowed --name "宅家KTV by沈�
 - **原作者**：杨家三郎（麦动开发者）
 - **原项目（安卓开源版）**：[GitHub](https://github.com/ktv668899/maidong-ktv) · [Gitee](https://gitee.com/weishilong/maidong-ktv)
 - **麦动KTV 桌面版（Windows / macOS 衍生版）**：[jj5437-commits/maidong-ktv-windows](https://github.com/jj5437-commits/maidong-ktv-windows)
-- **本修改版**：宅家KTV by沈七（在桌面版 v1.5.7 基础上做自定义增强，仅个人学习与非商用）
+- **本修改版**：宅家KTV by沈七 —— [sy947284931/zhaijia-ktv](https://github.com/sy947284931/zhaijia-ktv)（在桌面版 v1.5.7 基础上做自定义增强，仅个人学习与非商用）
 - **许可证**：见 [LICENSE.txt](LICENSE.txt)（衍生版须继续免费、开源、禁止商用，并注明原作者）

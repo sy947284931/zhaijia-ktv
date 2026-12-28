@@ -114,6 +114,27 @@
 
 ## 📝 更新记录
 
+**v1.5.7-custom · 汽水音乐 2046 二次验证闭环（r7）**：
+- **根因**：手机确认后服务端返回 `error_code=2046「为保障你的账号安全，请完成二次验证」`（新设备登录保护，旧代码直接报错放弃）。官方 PC 客户端会弹出官方二次验证组件（短信/身份验证），用户在同一浏览器会话里完成后带原决策的 `biz_params` + `isResend=true` 重发 `check_qrconnect` 换取登录态
+- **签名页窗口化**：`qishui_signer.py` 由无头模式改为普通窗口（平时放在屏幕外 `-32000,-32000`，不打扰使用；换成官方 SodaMusic UA、关闭 `navigator.webdriver`）；新增 `start_second_verify / mfa_state / show_window / hide_window / cancel_second_verify`，在安全页里调用随包附带的官方验证组件（`window.__qishuiSecondVerify`）并把窗口移到屏幕中央供用户操作，完成后自动移回屏幕外
+- **适配器**：遇到 2046 自动显示验证窗口并提示「需要安全验证：请在打开的浏览器窗口中完成身份验证」；轮询期间只读本地窗口状态、不重复打接口；用户完成后自动带 `biz_params` 与 `isResend=true` 重发确认，重发仍 2046 会再次弹出验证窗口；取消/关闭窗口/组件加载失败给出明确报错并收起窗口；`biz_params` 兼容对象 / JSON 串 / 查询串三种形态
+- **请求更贴近官方**：取码与轮询带页面采集的真实浏览器指纹 `account_sdk_source_info` 与 `x-tt-trace-id`（之前是占位值 `00`）
+- 冒烟测试新增 14 项（共 206 项全部通过）；无 Chrome/Edge 时仍退回纯 HTTP 并提示使用歌单分享链接导入
+
+**v1.5.7-custom · 汽水音乐扫码登录改用官方签名页（r6）**：
+- **根因**：日志显示手机扫码后状态能到 `scanned`，但下一次轮询就被 `error_code=7 访问太频繁` 拦住、再也收不到 `confirmed`。汽水 passport 有强风控，纯 HTTP 直发（不带 `a_bogus` 签名）在扫码后会被一路限流；而且参数里的 `qrcode_index_url` 被改写成了 `scan_login`，手机端点确认后服务端永远不会推进到确认态（手机显示登录成功、电脑端一直转圈）
+- **签名页**：新增 `qishui_signer.py`——用本机已装的 Chrome/Edge 无头模式开一个隔离页面，加载随包附带的官方安全组件（`qishui_sec/`：`security_host.html` + `bdms.js` 等），把 `get_qrcode` / `check_qrconnect` / 确认回调都交给页面里的 `window.__qishuiRequest` 发出，由官方脚本自动补 `a_bogus`；每个二维码一个独立浏览器上下文（独立 Cookie 罐），登录态直接从该上下文收割；结束/关窗即释放浏览器（不常驻内存）。没有 Chrome/Edge 时自动退回纯 HTTP 兜底
+- **二维码内容**：改回服务端下发的 `qrcode_index_url` 原样（`sdk-next` 页）；有签名页后这条路才能走到 `confirmed`
+- **限流提示**：`error_code=7` 不再显示「平台繁忙」，按临时限流自动冷却重试并保留已扫码状态（「已扫码，请在手机上确认登录（正在同步登录状态，请稍候…）」）
+- 新增 `--qishui-signer-test` 自检参数；冒烟测试 192 项全部通过
+
+**v1.5.7-custom · 修复汽水音乐扫码（r5）**：
+- **二维码内容**：改回官方 PC 3.7.0 的专用扫码页 `bff-pc.qishui.com/light/invoke/scan_login`（服务端下发的 `qrcode_index_url` 指向已下线的 `sdk-next` 页，抖音/浏览器打开都是 404）；明确提示用「汽水音乐」App → 搜索页 → 搜索框右侧「扫一扫」
+- **轮询风控**：按最新开源实现补齐 passport Web SDK 全套参数与请求头——`msToken`（88 字节 base64url+`==`）、`x-tt-passport-verify-portrait`、`x-tt-passport-trace-id`（每次随机 `biz_trace_id`）、`device_id/install_id/did/iid`、`request_host` 预转义、`is_frontier` 按取码响应原值回传（之前硬编码 `true` 与服务端返回的 `false` 不一致，易被判异常会话）
+- **设备身份持久化**：`device_id`(16 位) / `install_id`(15 位) 存到 `MaidongKTVWin\qishui_device.json` 长期复用（之前每张二维码随机生成，被当成新设备，扫码后一路 `error_code=7`）
+- **限流冷却**：`error_code=7` 按临时限流处理——冷却 5 秒后再轮询，期间保留「等待扫码/已扫码」状态，不再每 2.8 秒连续打接口把确认窗口打没；同一 token 最小轮询间隔 2.5 秒
+- 冒烟测试新增 17 项（共 186 项全部通过）
+
 **v1.5.7-custom · 修复「手机扫码显示登录成功，电脑端没反应」（r4）**：
 - **QQ音乐**：之前把腾讯 `ptqrlogin` 的返回码语义写反了——`67` 实际是「已扫码，等待手机确认（二维码认证中）」，旧代码却当成了「二维码已失效」并把轮询停掉，所以手机确认成功后电脑端永远收不到通知。现已按正确语义处理：`66` 未扫码 / `67` 已扫码待确认 / `65` 已失效 / `68` 取消 / `0` 登录成功（并同时参考提示文案兜底）；已扫码后轮询提速到 0.9 秒，接住只出现一次的 `0`；换取音乐登录态时显式携带 `p_skey/uin` 等 Cookie（跨域不依赖 CookieJar 自动带），并合并各步下发的 Cookie
 - **汽水音乐**：确认登录后按官方 `redirect_url` 跟一跳（仅允许 `api.qishui.com` / `bff-pc.qishui.com`）收割 `sessionid` 等 Cookie（之前只从响应体找，拿不到就报错）；轮询带上 `x-tt-passport-csrf-token` 与 `Accept: application/json`，间隔调为 2.8 秒防限流；数字状态 `1/2/3/4` 与 `new/scanned/confirmed/expired` 对齐

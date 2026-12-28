@@ -1328,6 +1328,10 @@ class Player:
 # ─────────────────────── GUI ───────────────────────
 
 import playlist_import as plimport
+try:
+    plimport.set_logger(log)  # 把扫码/登录细节写到应用日志，便于排查
+except Exception:
+    pass
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
@@ -1601,6 +1605,14 @@ class QRLoginDialog(QDialog):
             self._timer.stop()
         except Exception:
             pass
+        # 汽水音乐登录会临时启动无头浏览器当签名页；弹窗关闭/取消时把它释放掉，
+        # 放到后台线程里做，避免阻塞界面（可能还有一次轮询请求没回来）。
+        close_fn = getattr(self._session, "close", None)
+        if callable(close_fn):
+            try:
+                threading.Thread(target=close_fn, daemon=True).start()
+            except Exception:
+                pass
 
     def _start_qr(self):
         if self._busy:
@@ -4858,9 +4870,54 @@ def run_selftest():
     return finish(0)
 
 
+def run_signer_test():
+    """--qishui-signer-test：验证汽水签名页（无头 Chrome/Edge + 官方安全组件）在打包后可用。"""
+    path = os.path.join(DATA_DIR, "logs", "signer_test.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    lines = []
+
+    def w(msg):
+        lines.append(str(msg))
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
+    try:
+        import playlist_import as plimport
+        plimport.set_logger(w)
+        q = plimport.QishuiAdapter()
+        t0 = time.time()
+        r = q.qr_start()
+        w("[signer-test] signed=%s token_len=%d elapsed=%.1fs" % (
+            r["state"].get("signed"), len(r["state"].get("token") or ""), time.time() - t0))
+        if not r["state"].get("signed"):
+            w("[signer-test] FAIL: 未走签名页（可能退回纯 HTTP）")
+            q.close()
+            return 1
+        time.sleep(2.9)
+        p = q.qr_poll(r["state"])
+        w("[signer-test] poll status=%s message=%s" % (p.get("status"), p.get("message")))
+        q.close()
+        ok = p.get("status") in ("waiting", "scanned")
+        w("[signer-test] PASS" if ok else "[signer-test] FAIL: 轮询状态异常")
+        return 0 if ok else 1
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        w("[signer-test] EXCEPTION: %s: %s" % (type(e).__name__, e))
+        w(traceback.format_exc())
+        return 1
+
+
 def main():
     if "--selftest" in sys.argv:
         sys.exit(run_selftest())
+    if "--qishui-signer-test" in sys.argv:
+        sys.exit(run_signer_test())
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     try:

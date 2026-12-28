@@ -826,10 +826,14 @@ def main():
     fcg_ck = (fcg_call[2].get("headers") or {}).get("Cookie", "")
     check("p_skey=PSK" in fcg_ck, f"QQ musicu.fcg 请求同样显式携带 Cookie: {fcg_ck[:40]}")
 
-    def _qq_sess(login_json, extra_cookies=None):
+    def _qq_sess(login_json, extra_cookies=None, base_cookies=None, check_cookies=None, check_url="https://check_url"):
         s = _FakeSess()
-        s.cookies.update({"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
-        s.handlers["check_url"] = _FakeResp(cookies={"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
+        if base_cookies is None:
+            base_cookies = {"p_skey": "PSK", "uin": "o123456", "skey": "SK"}
+        s.cookies.update(base_cookies)
+        s.handlers["check_url" if check_url == "https://check_url" else "check_sig"] = _FakeResp(
+            cookies=check_cookies if check_cookies is not None
+            else {"p_skey": "PSK", "uin": "o123456", "skey": "SK"})
         s.handlers["oauth2.0/authorize"] = _FakeResp(
             headers={"Location": "https://y.qq.com/portal/wx_redirect.html?code=CODE1&state=state"})
 
@@ -862,6 +866,33 @@ def main():
           and "qm_keyst=QKEY_1" in (qacc.get("token") or ""),
           f"QQ 登录成功识别 qm_keyst 并带回账号: uid={qacc.get('uid')}")
 
+    # 真机问题复现：扫码后 Cookie 里没有 uin（uin 只在 check_sig 地址的 query 里），仍应登录成功
+    _uin_url = "https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1&uin=o007654321&service=login&ptsigx=abc"
+    sf_no_uin = _qq_sess({"code": 0, "req": {"code": 0}}, {"qm_keyst": "QKEY_2"},
+                         base_cookies={"pt_login_sig": "SIGX"},
+                         check_cookies={"p_skey": "PSK2", "skey": "SK2"}, check_url=_uin_url)
+    qnouin = qa2._finish_login(sf_no_uin, ["0", "0", _uin_url, "0", "登录成功", "%E5%B0%8F%E6%98%8E"],
+                               "%E5%B0%8F%E6%98%8E")
+    qa_no = qnouin.get("account") or {}
+    check(qnouin["status"] == "confirmed" and qa_no.get("uid") == "7654321" and qa_no.get("nickname") == "小明"
+          and "qm_keyst=QKEY_2" in (qa_no.get("token") or ""),
+          f"QQ Cookie 无 uin 时从 check_sig 地址解析 QQ 号并登录成功: uid={qa_no.get('uid')} nick={qa_no.get('nickname')}")
+    _sig_call = [c for c in sf_no_uin.calls if "check_sig" in c[1]][-1]
+    check("pt_login_sig=SIGX" in ((_sig_call[2].get("headers") or {}).get("Cookie") or ""),
+          "QQ check_sig 请求显式携带已有会话 Cookie")
+    check("uin=o007654321" in (qa_no.get("token") or "") or "uin=7654321" in (qa_no.get("token") or ""),
+          f"QQ 最终 Cookie 补上 uin: {qa_no.get('token', '')[:60]}")
+
+    # 授权被拒时给出可诊断信息
+    sf_deny = _qq_sess({"code": 0, "req": {"code": 0}}, {"qm_keyst": "QKEY_3"})
+    sf_deny.handlers["oauth2.0/authorize"] = _FakeResp(
+        headers={"Location": "https://graph.qq.com/oauth2.0/show?which=Login&display=pc"})
+    try:
+        qa2._finish_login(sf_deny, _qq_args, "小明")
+        check(False, "QQ authorize 未返回 code 应报错")
+    except plimport.ImportError_ as e:
+        check("授权未完成" in str(e) and "授权码" in str(e), f"QQ 授权失败提示明确: {e}")
+
     # ---- 汽水音乐：二维码改为 scan_login 页 + 轮询新状态/错误码 ----
     class _FakeQSess(_FakeSess):
         pass
@@ -889,6 +920,14 @@ def main():
     check(anew.qr_poll({"token": "t1"})["status"] == "waiting", "汽水 new → 等待扫码")
     acool = _qs_adapter({"data": {"error_code": 7, "status": "new"}})
     check(acool.qr_poll({"token": "t1"})["status"] == "waiting", "汽水限流错误码 7 → 继续等待（不误报失败）")
+    acool2 = _qs_adapter({"data": {"error_code": 7, "status": "new"}})
+    acool2._last_status = "scanned"
+    rc2 = acool2.qr_poll({"token": "t1"})
+    check(rc2["status"] == "scanned" and "确认登录" in rc2["message"],
+          f"汽水已扫码后遇限流 7 不回退成等待: {rc2['message']}")
+    areg = _qs_adapter({"data": {"error_code": 0, "status": "new"}})
+    areg._last_status = "scanned"
+    check(areg.qr_poll({"token": "t1"})["status"] == "scanned", "汽水已扫码后偶发 new 不回退成等待")
     ascan = _qs_adapter({"data": {"error_code": 0, "status": "scanned"}})
     rscan = ascan.qr_poll({"token": "t1"})
     check(rscan["status"] == "scanned" and "确认登录" in rscan["message"], "汽水 scanned → 已扫码待确认")
@@ -907,6 +946,43 @@ def main():
     _qs_hdr = ([c for c in aconf._qr_s.calls if "check_qrconnect" in c[1]][-1][2].get("headers") or {})
     check(_qs_hdr.get("x-tt-passport-csrf-token") == "CSRF1" and "json" in (_qs_hdr.get("Accept") or ""),
           f"汽水轮询带上 csrf 镜像头与 Accept: {_qs_hdr.get('x-tt-passport-csrf-token')}")
+    _qs_call = [c for c in aconf._qr_s.calls if "check_qrconnect" in c[1]][-1]
+    _qs_body = _qs_call[2].get("data") or ""
+    _qs_stub = (_qs_call[2].get("headers") or {}).get("x-ss-stub") or ""
+    _exp_stub = __import__("hashlib").md5(_qs_body.encode("utf-8")).hexdigest().upper()
+    check(_qs_stub == _exp_stub and _qs_body.startswith("is_frontier=false"),
+          f"汽水轮询 body 按 key 排序并带 x-ss-stub=MD5 大写、is_frontier 按取码值回传: {_qs_body[:60]}")
+    _qs_hdr2 = ([c for c in aconf._qr_s.calls if "check_qrconnect" in c[1]][-1][2].get("headers") or {})
+    check((_qs_hdr2.get("x-tt-passport-verify-portrait") or "").endswith(".login")
+          and len(_qs_hdr2.get("x-tt-passport-trace-id") or "") == 8,
+          "汽水轮询带 x-tt-passport-verify-portrait / x-tt-passport-trace-id 头")
+    _qs_qs = [c for c in aconf._qr_s.calls if "check_qrconnect" in c[1]][-1][1].split("?", 1)[-1]
+    check("msToken=" in _qs_qs and "device_id=" in _qs_qs and "install_id=" in _qs_qs
+          and "did=" in _qs_qs and "iid=" in _qs_qs
+          and "request_host=app%253A%252F%252Fresources" in _qs_qs,
+          "汽水轮询 query 带完整 SDK 公共参数（msToken/device_id/install_id/request_host 预转义）")
+    # is_frontier 取自服务端取码响应，为 true 时轮询原样回传 true
+    afr = _qs_adapter({"data": {"error_code": 0, "status": "new"}})
+    afr.qr_poll({"token": "t1", "is_frontier": True})
+    _fr_body = [c for c in afr._qr_s.calls if "check_qrconnect" in c[1]][-1][2].get("data") or ""
+    check(_fr_body.startswith("is_frontier=true"), f"汽水 is_frontier=true 时轮询回传 true: {_fr_body[:40]}")
+    # 限流 7：5 秒冷却期内不再发请求（避免连环限流把整个确认窗口打没）
+    acd = _qs_adapter({"data": {"error_code": 7, "status": "new"}})
+    _st_cd = {"token": "t1"}
+    r_cd1 = acd.qr_poll(_st_cd)
+    _n1 = len([c for c in acd._qr_s.calls if "check_qrconnect" in c[1]])
+    acd._qr_s.handlers["check_qrconnect"] = _FakeResp(json_data={"data": {"error_code": 0, "status": "new"}})
+    acd._last_poll_at = time.monotonic() - 3.0   # 超过最小间隔 2.5s，但仍在 5s 冷却期内
+    r_cd2 = acd.qr_poll(_st_cd)
+    _n2 = len([c for c in acd._qr_s.calls if "check_qrconnect" in c[1]])
+    check(r_cd1["status"] == "waiting" and _n2 == _n1 and r_cd2["status"] == "waiting" and "自动重试" in r_cd1["message"],
+          f"汽水限流 7 → 5 秒冷却期内跳过请求、不误报失败: {r_cd1['message']}")
+    # 最小轮询间隔 2.5s 内复用上次结果
+    acd._last_poll_at = time.monotonic()
+    acd._cooldown_until = 0.0
+    r_cd3 = acd.qr_poll(_st_cd)
+    _n3 = len([c for c in acd._qr_s.calls if "check_qrconnect" in c[1]])
+    check(_n3 == _n2 and r_cd3["status"] == "waiting", "汽水同一 token 2.5 秒内不重复请求")
     aconf_hdr = _qs_adapter({"data": {"error_code": 0, "status": "3"}},
                             set_cookie="sessionid=SID_H; Path=/; HttpOnly")
     rch = aconf_hdr.qr_poll({"token": "t1"})
@@ -935,11 +1011,13 @@ def main():
     check(_qs_adapter({"data": {"error_code": 0, "status": "4"}}).qr_poll({"token": "t1"})["status"] == "expired",
           "汽水 status=4 → 二维码已失效")
 
-    # 汽水二维码内容：是 scan_login 页，且提示指向汽水音乐 App 扫一扫
+    # 汽水二维码内容：原样使用服务端下发的 qrcode_index_url（sdk-next 页）
+    # 说明：scan_login 改写页只能上报「已扫码」，确认后服务端永远停在 scanned
     sqs = _FakeQSess()
+    _idx_url = "https://bff-pc.qishui.com/ucenter_web/app/sdk-next?next_url=x&qr_source_aid=386088&token=TOK9&uc_sdk=scan-auth"
     sqs.handlers["get_qrcode"] = _FakeResp(json_data={"data": {
         "token": "TOK9", "qrcode": "data:image/png;base64,AAAA",
-        "qrcode_index_url": "https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=TOK9"}})
+        "qrcode_index_url": _idx_url, "is_frontier": False, "expire_time": 1798386939}})
     aqs = plimport.QishuiAdapter()
     aqs._qr_s = sqs
     _cap = {}
@@ -949,6 +1027,10 @@ def main():
         _cap["text"] = text
         return _orig_make(text, **kw)
 
+    _orig_get_signer = plimport._qishui_get_signer
+    _orig_rel_signer = plimport._qishui_release_signer
+    plimport._qishui_get_signer = lambda: None          # 强制走纯 HTTP 兜底分支
+    plimport._qishui_release_signer = lambda: None
     plimport.make_qr_png = _cap_make
     _orig_ns2 = plimport._new_session
     plimport._new_session = lambda *a, **k: sqs
@@ -957,14 +1039,287 @@ def main():
     finally:
         plimport.make_qr_png = _orig_make
         plimport._new_session = _orig_ns2
+        plimport._qishui_get_signer = _orig_get_signer
+        plimport._qishui_release_signer = _orig_rel_signer
     ctext = _cap.get("text", "")
     check(qres2["png"][:8] == b"\x89PNG\r\n\x1a\n" and qres2["state"].get("token") == "TOK9",
           f"汽水二维码本地重新生成（PNG {len(qres2['png'])} 字节）")
-    check(ctext.startswith("https://bff-pc.qishui.com/light/invoke/scan_login?") and "token=TOK9" in ctext
-          and "os=Windows" in ctext,
-          f"汽水二维码内容为 scan_login 页（不是已废弃的 sdk-next）: {ctext[:72]}…")
+    check(ctext == _idx_url and qres2["state"].get("signed") is False,
+          f"汽水二维码原样使用 qrcode_index_url（不再改写 scan_login，无签名页时走 HTTP 兜底）: {ctext[:72]}…")
     check("汽水音乐" in qres2["hint"] and "扫一扫" in qres2["hint"] and "抖音" in qres2["hint"],
-          f"汽水扫码提示指向汽水音乐 App: {qres2['hint'][:36]}…")
+          f"汽水扫码提示指向汽水音乐 App 扫一扫: {qres2['hint'][:40]}…")
+    _qs2 = qres2["state"]
+    check(_qs2.get("is_frontier") is False and _qs2.get("expire_time") == 1798386939
+          and len(_qs2.get("device_id") or "") == 16 and len(_qs2.get("install_id") or "") == 15
+          and (_qs2.get("ms_token") or "").endswith("==") and len(_qs2.get("ms_token") or "") == 120
+          and (_qs2.get("verify_portrait_id") or "").endswith(".login"),
+          f"汽水会话状态完整（device_id/install_id/ms_token/verify_portrait_id/is_frontier）")
+    _gq_call = [c for c in sqs.calls if "get_qrcode" in c[1]][-1]
+    _gq_hdr = _gq_call[2].get("headers") or {}
+    _gq_qs = _gq_call[1].split("?", 1)[-1]
+    check((_gq_hdr.get("x-tt-passport-verify-portrait") or "").endswith(".login")
+          and len(_gq_hdr.get("x-tt-passport-trace-id") or "") == 8,
+          "汽水取码带 x-tt-passport-verify-portrait / x-tt-passport-trace-id 头")
+    check("msToken=" in _gq_qs and "device_id=" in _gq_qs and "install_id=" in _gq_qs
+          and "request_host=app%253A%252F%252Fresources" in _gq_qs,
+          "汽水取码带完整 SDK 公共参数")
+    # 设备身份持久化复用（同一身份持续使用，避免每次随机 device_id 被风控 error_code=7）
+    _dev1 = plimport._qs_load_device()
+    _dev_path = plimport._qs_device_file()
+    plimport._QS_DEVICE = None
+    _dev2 = plimport._qs_load_device()
+    check(_dev1 == _dev2 and len(_dev1["device_id"]) == 16 and len(_dev1["install_id"]) == 15
+          and os.path.isfile(_dev_path),
+          f"汽水设备身份持久化复用（非每次随机）: {_dev1['device_id'][:4]}***")
+    _ms_a, _ms_b = plimport._qs_ms_token(), plimport._qs_ms_token()
+    check(len(_ms_a) == 120 and _ms_a.endswith("==") and _ms_a != _ms_b,
+          f"汽水 msToken 每次随机 88 字节 base64url + ==: {len(_ms_a)} 字符")
+
+    # 汽水签名页模式（正式路径）：取码/轮询都经安全页发（页面自动补 a_bogus），
+    # 登录态从隔离浏览器 Cookie 罐收割；完成后关闭会话并释放无头浏览器
+    class _FakeSigner:
+        def __init__(self):
+            self.calls = []
+            self.closed = []
+            self.jar = {"sessionid": "SID_SIGN", "sessionid_ss": "SID_SIGN_SS",
+                        "passport_csrf_token": "CSRF_S"}
+
+        def new_session(self, ms_token):
+            self.calls.append(("new_session", ms_token))
+            return {"ctx": "CTX_S", "tid": "T_S", "sid": "S_S"}
+
+        def browser_info(self, page):
+            return "ENC_FP123"
+
+        def request(self, page, method, url, headers=None, body=None, timeout=20):
+            self.calls.append((method, url, headers or {}, body, (page or {}).get("sid")))
+            if "get_qrcode" in url:
+                payload = {"data": {"token": "TOK_S", "qrcode_index_url": _idx_url,
+                                    "is_frontier": False, "expire_time": 1798386939}}
+            else:
+                payload = {"data": {"error_code": 0, "status": "confirmed"}}
+            return {"status": 200, "body": __import__("json").dumps(payload),
+                    "responseURL": url + "&a_bogus=" + "B" * 44, "headers": ""}
+
+        def cookies(self, page):
+            return dict(self.jar)
+
+        def close_session(self, page):
+            self.closed.append(page)
+
+    _fs = _FakeSigner()
+    _fb = {"released": 0}
+    _orig_get_signer = plimport._qishui_get_signer
+    _orig_rel_signer = plimport._qishui_release_signer
+    plimport._qishui_get_signer = lambda: _fs
+    plimport._qishui_release_signer = lambda: _fb.__setitem__("released", _fb["released"] + 1)
+    _cap2 = {}
+    _orig_make2 = plimport.make_qr_png
+
+    def _cap_make2(text, **kw):
+        _cap2["text"] = text
+        return _orig_make2(text, **kw)
+
+    plimport.make_qr_png = _cap_make2
+    try:
+        asig = plimport.QishuiAdapter()
+        asig._me = lambda cookie: {"platform": "qishui", "uid": "8", "nickname": "签名页测试",
+                                   "token": cookie, "extra": {}}
+        sres = asig.qr_start()
+        sst = sres["state"]
+        spoll = asig.qr_poll(sst)
+    finally:
+        plimport.make_qr_png = _orig_make2
+        plimport._qishui_get_signer = _orig_get_signer
+        plimport._qishui_release_signer = _orig_rel_signer
+    _gq_s = [c for c in _fs.calls if c[0] == "GET" and "get_qrcode" in c[1]]
+    _pl_s = [c for c in _fs.calls if c[0] == "POST" and "check_qrconnect" in c[1]]
+    check(_gq_s and _gq_s[0][2].get("Cookie") is None and _cap2.get("text") == _idx_url,
+          f"汽水签名页模式：取码经页面发（不带手工 Cookie），二维码仍用 index_url 原样: {_cap2.get('text', '')[:56]}…")
+    check(sst.get("signed") is True and sst.get("token") == "TOK_S",
+          "汽水签名页模式：状态标记 signed=True，token 来自签名页响应")
+    check("account_sdk_source_info=ENC_FP123" in _gq_s[0][1]
+          and "x-tt-trace-id" in _gq_s[0][2] and _gq_s[0][2].get("x-tt-passport-trace-id"),
+          "汽水签名页模式：取码带真实浏览器指纹 account_sdk_source_info 与 x-tt-trace-id")
+    check(bool(_pl_s) and _pl_s[0][3].startswith("is_frontier=false") and _pl_s[0][4] == "S_S"
+          and (_pl_s[0][2].get("x-ss-stub") or "") == __import__("hashlib").md5(
+              (_pl_s[0][3] or "").encode("utf-8")).hexdigest().upper(),
+          "汽水签名页模式：轮询在页面会话里发，body 排序并带 x-ss-stub")
+    sat = (spoll.get("account") or {}).get("token") or ""
+    check(spoll["status"] == "confirmed" and "sessionid=SID_SIGN" in sat and "sessionid_ss=SID_SIGN_SS" in sat,
+          f"汽水签名页模式：从浏览器 Cookie 罐收割 sessionid 登录成功: {sat[:48]}")
+    check(bool(_fs.closed) and _fb["released"] >= 1,
+          "汽水签名页模式：登录成功后关闭浏览器会话并释放无头浏览器")
+    # 签名页请求异常时轮询不判失败（保留已扫码状态、自动重试）
+    _sbad = plimport.QishuiAdapter()
+    _sbad._signer = _fs
+    _sbad._signer_page = {"sid": "S_S"}
+    _sbad._last_status = "scanned"
+
+    def _boom(*a, **k):
+        raise RuntimeError("signer timeout")
+
+    _sbad._signer = type("X", (), {"request": staticmethod(_boom), "cookies": lambda self, p: {},
+                                   "close_session": lambda self, p: None})()
+    _rbad2 = _sbad.qr_poll({"token": "t1", "signed": True})
+    check(_rbad2["status"] == "scanned" and "自动重试" in _rbad2["message"],
+          f"汽水签名页异常时保留已扫码状态并自动重试: {_rbad2['message']}")
+
+    # 汽水 2046 二次验证闭环：安全页拉起官方验证组件 → 窗口显示 → 用户完成后带 biz_params+isResend 重发
+    _nbp = plimport._qs_norm_biz_params
+    check(_nbp({"a": "1", "b": None, "c": {"x": 2}}) == {"a": "1", "c": '{"x":2}'}
+          and _nbp('{"k": "v", "n": 3}') == {"k": "v", "n": "3"}
+          and _nbp("a=1&b=hello+world") == {"a": "1", "b": "hello world"}
+          and _nbp(None) == {} and _nbp("") == {},
+          "汽水 biz_params 三种形态（对象/JSON 串/查询串）归一为键值对")
+
+    class _MfaSigner:
+        def __init__(self, resend_payloads=None):
+            self.calls = []
+            self.started = []
+            self.shown = 0
+            self.hidden = 0
+            self.closed = []
+            self.state = {"state": "running"}
+            self.resend_payloads = list(resend_payloads or [])
+            self.jar = {"sessionid": "SID_MFA", "passport_csrf_token": "CSRF_M"}
+
+        def new_session(self, ms_token):
+            return {"ctx": "CTX_M", "tid": "T_M", "sid": "S_M"}
+
+        def browser_info(self, page):
+            return "ENC_MFA"
+
+        def start_second_verify(self, page, decision, general=None):
+            self.started.append((dict(decision or {}), dict(general or {})))
+            self.state = {"state": "running"}
+            return True
+
+        def show_window(self, page):
+            self.shown += 1
+            return True
+
+        def hide_window(self, page):
+            self.hidden += 1
+
+        def mfa_state(self, page):
+            return dict(self.state)
+
+        def request(self, page, method, url, headers=None, body=None, timeout=20):
+            self.calls.append((method, url, headers or {}, body, (page or {}).get("sid")))
+            if "get_qrcode" in url:
+                payload = {"data": {"token": "TOK_M", "qrcode_index_url": _idx_url, "is_frontier": False}}
+            elif "isResend=true" in url:
+                payload = (self.resend_payloads.pop(0) if self.resend_payloads
+                           else {"data": {"error_code": 0, "status": "waiting"}})
+            else:
+                payload = {"data": {
+                    "error_code": 2046, "status": "new", "description": "为保障你的账号安全，请完成二次验证",
+                    "biz_params": {"verify_ticket": "TK1", "extra": {"a": 1}},
+                    "url": "https://verify.zijieapi.com/obj/verify.js",
+                    "verify_from": "verify", "verify_ways": [{"way": "sms"}],
+                    "verify_scene_desc": "登录保护",
+                    "event_params": {"verify_reason": "login", "verify_scene": "scan"}}}
+            return {"status": 200, "body": __import__("json").dumps(payload),
+                    "responseURL": url + "&a_bogus=" + "B" * 44, "headers": ""}
+
+        def cookies(self, page):
+            return dict(self.jar)
+
+        def close_session(self, page):
+            self.closed.append(page)
+
+    def _mfa_setup(signer, resend_payloads=None):
+        if resend_payloads is not None:
+            signer.resend_payloads = list(resend_payloads)
+        plimport._qishui_get_signer = lambda: signer
+        plimport._qishui_release_signer = lambda: _mrel.__setitem__("n", _mrel["n"] + 1)
+        plimport.make_qr_png = lambda text, **kw: _orig_make2(text, **kw)
+        a = plimport.QishuiAdapter()
+        a._me = lambda cookie: {"platform": "qishui", "uid": "7", "nickname": "二次验证测试",
+                                "token": cookie, "extra": {}}
+        return a, a.qr_start()
+
+    _mrel = {"n": 0}
+    _orig_get_m = plimport._qishui_get_signer
+    _orig_rel_m = plimport._qishui_release_signer
+    _orig_make_m = plimport.make_qr_png
+    try:
+        # 2046 → 拉起验证窗口，等待用户在浏览器里完成；轮询期间不重复打服务端
+        _ms1 = _MfaSigner([{"data": {"error_code": 0, "status": "confirmed"}}])
+        _am1, _mres1 = _mfa_setup(_ms1)
+        _mst1 = _mres1["state"]
+        _mr1 = _am1.qr_poll(_mst1)
+        check(_mr1["status"] == "scanned" and "安全验证" in _mr1["message"] and "浏览器窗口" in _mr1["message"],
+              f"汽水 2046 → 提示在弹出的浏览器窗口完成安全验证: {_mr1['message'][:40]}…")
+        check(_ms1.shown == 1 and len(_ms1.started) == 1,
+              "汽水 2046 → 在安全页拉起官方二次验证组件并显示验证窗口")
+        _dec0, _gp0 = _ms1.started[0]
+        check(_dec0.get("verify_ticket") is None and _dec0.get("url") == "https://verify.zijieapi.com/obj/verify.js"
+              and str(_dec0.get("biz_params") or "") and bool(_dec0.get("verify_portrait_id")),
+              "汽水 2046 决策 {**外层, **data} 合并后交给官方组件（含 url/biz_params/verify_portrait_id）")
+        check(_gp0.get("device_id") == _mst1["device_id"] and _gp0.get("iid") == _mst1["install_id"]
+              and _gp0.get("device_platform") == "PC",
+              f"汽水二次验证组件拿到设备通用参数 generalParams: {_gp0.get('device_platform')}")
+        _ms1.state = {"state": "running"}
+        _mr1b = _am1.qr_poll(_mst1)
+        check(_mr1b["status"] == "scanned" and "安全验证" in _mr1b["message"]
+              and len([c for c in _ms1.calls if "check_qrconnect" in c[1]]) == 1,
+              "汽水二次验证进行中：轮询只读本地窗口状态，不重复请求服务端")
+        # 用户在窗口里完成验证 → 带原决策 biz_params + isResend=true 重发确认 → 登录成功
+        _ms1.state = {"state": "done", "result": {"status": True}}
+        _mr2 = _am1.qr_poll(_mst1)
+        _resend_calls = [c for c in _ms1.calls if "check_qrconnect" in c[1] and "isResend=true" in c[1]]
+        _rc0 = _resend_calls[0] if _resend_calls else ("", "", {}, "", "")
+        _rb = _rc0[3] or ""
+        check(len(_resend_calls) == 1 and "verify_ticket=TK1" in _rb and "extra=" in _rb
+              and _rb.startswith("is_frontier=false") and "token=TOK_M" in _rb,
+              f"汽水验证完成后重发 check_qrconnect(isResend=true) 并并入 biz_params: {_rb[:90]}")
+        check((_rc0[2].get("x-ss-stub") or "") == __import__("hashlib").md5(_rb.encode("utf-8")).hexdigest().upper()
+              and _rc0[1].count("isResend=true") == 1,
+              "汽水重发请求：x-ss-stub 按新 body 重算，isResend=true 在查询参数里")
+        _mk = (_mr2.get("account") or {}).get("token") or ""
+        check(_mr2["status"] == "confirmed" and "sessionid=SID_MFA" in _mk and _ms1.closed,
+              f"汽水二次验证通过 → 重发确认拿到登录态并关闭验证窗口: {_mk[:40]}")
+        check(_mrel["n"] >= 1, "汽水二次验证登录成功后释放浏览器")
+
+        # 重发后平台仍返回 2046：保持等待并再次显示验证窗口
+        _ms2 = _MfaSigner([{"data": {"error_code": 2046, "status": "new",
+                                     "biz_params": {"verify_ticket": "TK2"}}}])
+        _am2, _mres2 = _mfa_setup(_ms2)
+        _mst2 = _mres2["state"]
+        _am2.qr_poll(_mst2)
+        _ms2.state = {"state": "done", "result": {"status": True}}
+        _mr3 = _am2.qr_poll(_mst2)
+        check(_mr3["status"] == "scanned" and "仍要求" in _mr3["message"] and len(_ms2.started) == 2
+              and _mst2.get("mfa_active") is True and bool(_mst2.get("mfa_decision", {}).get("verify_ticket") is None)
+              and _ms2.shown == 2,
+              f"汽水重发后仍 2046 → 更新决策并再次弹出验证窗口: {_mr3['message'][:36]}…")
+
+        # 用户取消/验证失败：收起窗口并明确报错（可刷新重试）
+        _ms3 = _MfaSigner()
+        _am3, _mres3 = _mfa_setup(_ms3)
+        _mst3 = _mres3["state"]
+        _am3.qr_poll(_mst3)
+        _ms3.state = {"state": "done", "result": {"status": False, "message": "用户取消二次验证"}}
+        _mr4 = _am3.qr_poll(_mst3)
+        check(_mr4["status"] == "error" and "二次验证未完成" in _mr4["message"] and "用户取消" in _mr4["message"]
+              and _ms3.hidden >= 1 and _ms3.closed,
+              f"汽水二次验证取消 → 明确报错并收起验证窗口: {_mr4['message'][:44]}…")
+
+        # 组件加载失败：同样明确报错，不无限等待
+        _ms4 = _MfaSigner()
+        _am4, _mres4 = _mfa_setup(_ms4)
+        _mst4 = _mres4["state"]
+        _am4.qr_poll(_mst4)
+        _ms4.state = {"state": "error", "message": "二次验证组件加载失败：verify.js"}
+        _mr5 = _am4.qr_poll(_mst4)
+        check(_mr5["status"] == "error" and "组件加载失败" in _mr5["message"],
+              f"汽水二次验证组件异常 → 明确报错: {_mr5['message'][:44]}…")
+    finally:
+        plimport._qishui_get_signer = _orig_get_m
+        plimport._qishui_release_signer = _orig_rel_m
+        plimport.make_qr_png = _orig_make_m
 
     # 弹窗：小尺寸二维码被整数倍放大
     dlg_tiny = win.QRLoginDialog(plimport.new_qr_session("qq"), "qq", window)

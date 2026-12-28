@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import zlib
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import requests
 
@@ -51,6 +51,24 @@ UA_MOBILE = (
 
 class ImportError_(Exception):
     """歌单导入/登录过程中面向用户的大白话错误。"""
+
+
+_LOGGER = None
+
+
+def set_logger(fn):
+    """由主程序注入日志函数（把登录细节写进 maidong.log，便于排查）。"""
+    global _LOGGER
+    _LOGGER = fn
+
+
+def _log(msg):
+    if _LOGGER is None:
+        return
+    try:
+        _LOGGER(str(msg))
+    except Exception:
+        pass
 
 
 # ───────────────────────── 通用小工具 ─────────────────────────
@@ -628,8 +646,7 @@ class QQAdapter:
         check_url = args[2] if len(args) > 2 else ""
         if not check_url:
             raise ImportError_("QQ 登录失败：未返回校验地址")
-        r2 = s.get(check_url, allow_redirects=False,
-                   headers={"Referer": "https://xui.ptlogin2.qq.com/"}, timeout=15)
+        nick = unquote(nick or "")
         # 全程复用同一会话，并把所有非空 Cookie 汇总成一条显式带上：
         # check_sig 下发的 p_skey / uin 属于 ptlogin2.qq.com 域，requests 的 CookieJar
         # 不会把它们自动发给 graph.qq.com / u.y.qq.com；不显式携带就换不到授权码。
@@ -645,17 +662,37 @@ class QQAdapter:
                     jar[k] = v
 
         _sync()
+        # QQ 号就在 check_sig 地址的 query 里（ptuiCB 第三段，如 ...check_sig?...&uin=o0123456789&...）。
+        # 扫码这一步的 Cookie 里通常还没有 uin，之前只从 Cookie 取导致「手机确认成功、电脑却报没取到 QQ 号」。
+        q_url = {}
+        try:
+            q_url = parse_qs(urlparse(check_url).query or "")
+        except Exception:
+            q_url = {}
+        uin_q = (q_url.get("uin") or [""])[0]
+        ck_hdr = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
+        h2 = {"Referer": "https://xui.ptlogin2.qq.com/"}
+        if ck_hdr:
+            h2["Cookie"] = ck_hdr
+        r2 = s.get(check_url, allow_redirects=False, headers=h2, timeout=15)
+        _sync()
         for k, v in _resp_cookies(r2).items():
-            if v and (k in ("p_skey", "skey", "uin") or not jar.get(k)):
+            if v and (k in ("p_skey", "skey", "uin", "p_uin", "ptui_loginuin") or not jar.get(k)):
                 jar[k] = v
         p_skey = jar.get("p_skey") or ""
         if not p_skey:
+            _log(f"[qq] finish: no p_skey after check_sig; status={getattr(r2, 'status_code', '?')} cookies={sorted(jar.keys())}")
             raise ImportError_("QQ 登录失败：没取到登录凭据（p_skey），请重试")
         gtk = _gtk(p_skey)
-        uin_raw = jar.get("uin") or ""
-        uid = (uin_raw or "").lstrip("o").lstrip("0") or uin_raw or ""
+        uin_raw = uin_q or jar.get("uin") or jar.get("p_uin") or jar.get("ptui_loginuin") or jar.get("luin") or ""
+        uid = re.sub(r"\D", "", str(uin_raw))
+        uid = uid.lstrip("0") if uid else ""
         if not uid:
+            _log(f"[qq] finish: no uin; check_url_keys={sorted(q_url.keys())} cookies={sorted(jar.keys())}")
             raise ImportError_("QQ 登录失败：没取到 QQ 号，请重试")
+        # 补上 uin Cookie（形如 o0123456789），部分授权/音乐接口会读它
+        if not jar.get("uin") and uin_q:
+            jar["uin"] = uin_q
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
         form = {
             "response_type": "code", "client_id": "100497308",
@@ -671,7 +708,15 @@ class QQAdapter:
         loc = r3.headers.get("Location") or ""
         m = re.search(r"[?&]code=([^&]+)", loc)
         if not m:
-            raise ImportError_("QQ 授权未完成：没有取到授权码，请重新扫码")
+            try:
+                body_snip = (r3.content or b"").decode("utf-8", errors="ignore")[:120].replace("\n", " ")
+            except Exception:
+                body_snip = ""
+            _log(f"[qq] authorize failed: status={getattr(r3, 'status_code', '?')} loc={loc[:140]} body={body_snip}")
+            hint = ""
+            if "oauth2.0/show" in loc:
+                hint = "（QQ 授权页没有放行，可能需要在手机 QQ 上确认授权，或账号登录受限）"
+            raise ImportError_(f"QQ 授权未完成：没有取到授权码{hint}，请重新扫码")
         code_val = m.group(1)
         _sync()
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
@@ -703,7 +748,8 @@ class QQAdapter:
         for k, v in _resp_cookies(r4).items():
             if v:
                 jar[k] = v
-        got_key = any(jar.get(k) for k in ("qm_keyst", "qqmusic_key", "musicid", "euin", "musickey"))
+        got_key = any(jar.get(k) for k in ("qm_keyst", "qqmusic_key", "musickey"))
+        _log(f"[qq] QQLogin rc={rc} rmsg={rmsg[:80]!r} music_cookie={got_key}")
         if rc not in (0, None) or (rc is None and not got_key):
             low = (rmsg or "").lower()
             hint = ""
@@ -716,6 +762,13 @@ class QQAdapter:
         if not got_key:
             # 没拿到 QQ音乐 登录 Cookie，说明只是完成了 QQ 授权但没换到音乐登录态
             raise ImportError_("QQ音乐登录状态换取失败（没拿到登录 Cookie），请重试；若手机提示设备超限，请先在 QQ音乐 里清理登录设备")
+        # 最终 Cookie 里若带 uin，以它为准修正 uid（可能比链接里的更规范）
+        fin_uin = jar.get("uin") or jar.get("qqmusic_uin") or ""
+        fin_digits = re.sub(r"\D", "", str(fin_uin)).lstrip("0") if fin_uin else ""
+        if fin_digits and fin_digits != uid:
+            uid = fin_digits
+        if not jar.get("uin"):
+            jar["uin"] = f"o{uid.zfill(10)}"
         cookie_str = "; ".join(f"{k}={v}" for k, v in jar.items() if v)
         return {"status": "confirmed", "account": {
             "platform": "qq", "uid": uid,
@@ -1177,14 +1230,150 @@ def _find_values(obj, keys, depth=0):
     return None
 
 
+_QS_DEVICE = None
+
+
+def _qs_device_file():
+    p = os.environ.get("MAIDONG_QISHUI_DEVICE_FILE")
+    if p:
+        return p
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "MaidongKTVWin", "qishui_device.json")
+
+
+def _qs_load_device():
+    """汽水 passport 按 device_id 做风控：同一设备身份持续使用后服务端才会补发 odin_tt，
+    每个二维码都换随机 device_id 会被当成新设备（扫码后容易 error_code=7），所以持久化复用。"""
+    global _QS_DEVICE
+    if isinstance(_QS_DEVICE, dict) and len(str(_QS_DEVICE.get("device_id") or "")) == 16:
+        return _QS_DEVICE
+    dev = None
+    try:
+        with open(_qs_device_file(), "r", encoding="utf-8") as f:
+            dev = json.load(f)
+    except Exception:
+        dev = None
+    ok = (isinstance(dev, dict)
+          and bool(re.fullmatch(r"\d{16}", str(dev.get("device_id", ""))))
+          and bool(re.fullmatch(r"\d{15}", str(dev.get("install_id", "")))))
+    if not ok:
+        dev = {"device_id": "".join(random.choice(string.digits) for _ in range(16)),
+               "install_id": "".join(random.choice(string.digits) for _ in range(15))}
+        try:
+            path = _qs_device_file()
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(dev, f)
+        except Exception:
+            pass
+    _QS_DEVICE = dev
+    return dev
+
+
+def _qs_ms_token():
+    """msToken：88 字节随机 → base64url 无填充 + '=='（与官方 Web SDK 一致）。"""
+    raw = base64.urlsafe_b64encode(os.urandom(88)).decode("ascii").rstrip("=")
+    return raw + "=="
+
+
+def _qs_cookie_map(cookie_str):
+    out = {}
+    for part in str(cookie_str or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+    return out
+
+
+def _qs_merge_cookie(cookie_str, pairs):
+    out = _qs_cookie_map(cookie_str)
+    for k, v in (pairs or {}).items():
+        if k and v not in (None, ""):
+            out[str(k).strip()] = str(v).strip()
+    return "; ".join(f"{k}={v}" for k, v in out.items() if v)
+
+
+def _qs_norm_biz_params(value):
+    """把 2046 决策里的 biz_params 归一成字符串键值对。
+
+    平台下发的形态不固定：可能是 JSON 字符串、k=v&k2=v2 查询串，或已经是对象。
+    二次验证完成后要原样并入重发确认的表单（对齐官方前端 normalizeBizParams）。
+    """
+    if not value:
+        return {}
+    src = value
+    if isinstance(src, str):
+        text = src.strip()
+        if not text:
+            return {}
+        try:
+            src = json.loads(text)
+        except Exception:
+            out = {}
+            for pair in text.split("&"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    k = unquote(k.replace("+", " "))
+                    if k:
+                        out[k] = unquote(v.replace("+", " "))
+            return out
+    if not isinstance(src, dict):
+        return {}
+    out = {}
+    for k, v in src.items():
+        if v is None:
+            continue
+        if isinstance(v, (dict, list)):
+            out[str(k)] = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        else:
+            out[str(k)] = str(v)
+    return out
+
+
+def _qishui_get_signer():
+    """取汽水签名页（无头 Chrome/Edge + 官方安全组件 bdms.js）。
+
+    汽水 passport 对裸 HTTP 风控很严：手机扫码确认后轮询会被一路 error_code=7，
+    所以正常路径走签名页；本机没有浏览器或启动失败时返回 None，调用方退回纯 HTTP。
+    """
+    try:
+        import qishui_signer
+        return qishui_signer.get_signer()
+    except Exception as e:  # noqa: BLE001
+        _log(f"[qishui] signer unavailable: {type(e).__name__}: {e}")
+        return None
+
+
+def _qishui_release_signer():
+    """关闭签名页浏览器，释放内存（二维码登录结束/弹窗关闭后调用）。"""
+    try:
+        import qishui_signer
+        qishui_signer.release_signer()
+    except Exception:
+        pass
+
+
 class QishuiAdapter:
     key = "qishui"
     name = "汽水音乐"
+
+    # 汽水 passport 的最小轮询间隔 / 限流冷却（秒）
+    _MIN_POLL_INTERVAL = 2.5
+    _RATE_LIMIT_COOLDOWN = 5.0
 
     def __init__(self):
         self.s = _new_session()
         self._qr_s = None
         self._iid = "27960026095955"
+        self._last_status = None
+        self._last_log_key = None
+        self._last_result = None
+        self._last_poll_at = 0.0
+        self._cooldown_until = 0.0
+        self._signer = None
+        self._signer_page = None
 
     def _pc_headers(self, cookie=""):
         h = {"User-Agent": "LunaPC/3.0.0(290101097)",
@@ -1193,101 +1382,449 @@ class QishuiAdapter:
             h["Cookie"] = cookie
         return h
 
+    def _qs_common_params(self, st, trace):
+        """汽水 passport Web SDK 公共参数（对齐官方 PC 3.7.0 客户端，发送时按 key 排序）。"""
+        return {
+            "passport_jssdk_version": "2.4.13",
+            "passport_jssdk_type": "normal",
+            "is_from_ttaccountsdk": "1",
+            "aid": "386088",
+            "language": "zh",
+            "account_sdk_source": "web",
+            "p_js_v": "2.4.13",
+            "p_js_t": "pro",
+            "p_zt": "3.3.5",
+            "p_ver": "1.0.29",
+            "request_host": "app%3A%2F%2Fresources",
+            "p_bd": "1.0.0.41",
+            "is_new_login": "1",
+            "is_from_iesaccountsaas": "1",
+            "device_platform": "PC",
+            "version_code": "3.5.2",
+            # 安全页 window.__qishuiBrowserInfo() 采集并 xor5 加密的浏览器指纹；
+            # 拿不到时沿用占位值（纯 HTTP 兜底路径）
+            "account_sdk_source_info": st.get("account_sdk_source_info") or "00",
+            "biz_trace_id": trace,
+            "device_id": st.get("device_id") or "",
+            "install_id": st.get("install_id") or "",
+            "did": st.get("device_id") or "",
+            "iid": st.get("install_id") or "",
+            "msToken": st.get("ms_token") or "",
+        }
+
+    def _qs_headers(self, st, trace, cookie, body=None):
+        tid = uuid.uuid4().hex
+        h = {
+            "User-Agent": UA_PC,
+            "Accept": "application/json, text/javascript",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "x-tt-passport-verify-portrait": st.get("verify_portrait_id") or "",
+            "x-tt-passport-trace-id": trace,
+            "x-tt-trace-id": f"00-{tid}-{tid[:16]}-01",
+        }
+        csrf = ""
+        for part in str(cookie or "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k = k.strip()
+                if k in ("passport_csrf_token", "passport_csrf_token_default") and v.strip():
+                    csrf = v.strip()
+                    break
+        if csrf:
+            h["x-tt-passport-csrf-token"] = csrf
+        if cookie:
+            h["Cookie"] = cookie
+        if body is not None:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+            h["x-ss-stub"] = hashlib.md5(body.encode("utf-8")).hexdigest().upper()
+        return h
+
+    @staticmethod
+    def _qs_absorb_cookie(st, resp, sess):
+        """把响应 Set-Cookie 与会话 jar 合并进 state.cookie（后续请求显式带上）。"""
+        pairs = _resp_cookies(resp)
+        try:
+            jar = sess.cookies.get_dict() if sess is not None else {}
+        except Exception:
+            jar = {}
+        for k, v in (jar or {}).items():
+            if k and v and k not in pairs:
+                pairs[k] = str(v)
+        st["cookie"] = _qs_merge_cookie(st.get("cookie"), pairs)
+
+    def _qs_finish(self, res):
+        self._last_result = res
+        return res
+
+    def _close_signer(self):
+        """关闭当前二维码的签名页会话并释放浏览器（没启动过则无操作）。"""
+        signer, page = self._signer, self._signer_page
+        self._signer = None
+        self._signer_page = None
+        if signer is not None:
+            try:
+                signer.close_session(page)
+            except Exception:
+                pass
+            _qishui_release_signer()
+
+    def close(self):
+        """弹窗关闭 / 刷新二维码 / 登录结束时调用，回收无头浏览器。"""
+        self._close_signer()
+
     # ── 扫码登录 ──
     def qr_start(self):
+        self._close_signer()
         s = _new_session()
         self._qr_s = s
-        q = {
-            "passport_jssdk_version": "2.4.13", "passport_jssdk_type": "normal",
-            "is_from_ttaccountsdk": "1", "aid": "386088",
+        self._last_status = None
+        self._last_log_key = None
+        self._last_result = None
+        self._last_poll_at = 0.0
+        self._cooldown_until = 0.0
+        dev = _qs_load_device()
+        st = {
+            "token": "",
+            "device_id": dev["device_id"],
+            "install_id": dev["install_id"],
+            "ms_token": _qs_ms_token(),
+            "verify_portrait_id": f"{uuid.uuid4()}.login",
+            "is_frontier": False,
+            "cookie": "",
+            "expire_time": 0,
+            "signed": False,
+        }
+        trace = uuid.uuid4().hex[:8]
+        base_params = {
             "next": "https://api.qishui.com", "need_logo": "false",
             "need_short_url": "false", "is_new_login": "1",
         }
-        r = s.get("https://api.qishui.com/passport/web/get_qrcode/", params=q, timeout=15)
-        d = _resp_json(r)
+
+        def _gq_url():
+            p = self._qs_common_params(st, trace)
+            p.update(base_params)
+            return "https://api.qishui.com/passport/web/get_qrcode/?" + urlencode(sorted(p.items()))
+
+        d = None
+        # 首选：经签名页发请求（页面里的官方 bdms.js 自动补 a_bogus 签名）。
+        # 汽水 passport 对裸 HTTP 风控很严：手机扫码后轮询会被一路 error_code=7，
+        # 电脑端永远读不到确认结果，所以正常走签名页。
+        signer = _qishui_get_signer()
+        if signer is not None:
+            try:
+                page = signer.new_session(st["ms_token"])
+                self._signer, self._signer_page = signer, page
+                # 浏览器指纹（account_sdk_source_info）必须来自真实页面，缺失/占位容易被判异常设备
+                try:
+                    info = signer.browser_info(page)
+                except Exception:
+                    info = ""
+                if info:
+                    st["account_sdk_source_info"] = info
+                resp = signer.request(page, "GET", _gq_url(),
+                                      self._qs_headers(st, trace, None), None, timeout=15)
+                body_txt = str(resp.get("body") or "")
+                parsed = json.loads(body_txt) if body_txt else {}
+                if (isinstance(parsed, dict) and isinstance(parsed.get("data"), dict)
+                        and resp.get("status") == 200):
+                    d = parsed
+                    st["signed"] = True
+                    ru = str(resp.get("responseURL") or "")
+                    _log(f"[qishui] signer get_qrcode ok: a_bogus={'yes' if 'a_bogus=' in ru else 'no'} "
+                         f"err={parsed['data'].get('error_code')}")
+                else:
+                    _log(f"[qishui] signer get_qrcode bad resp: http={resp.get('status')} {body_txt[:120]}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"[qishui] signer get_qrcode failed: {type(e).__name__}: {e}; fallback direct")
+            if d is None:
+                self._close_signer()
+        if d is None:
+            # 兜底：纯 HTTP 直发（本机没有 Chrome/Edge 或签名页异常时）
+            # 先访问一次官网，让服务端种下 odin_tt / passport_csrf_token 等会话 Cookie
+            try:
+                r0 = s.get("https://www.qishui.com/", timeout=10)
+                self._qs_absorb_cookie(st, r0, s)
+            except Exception:
+                pass
+            r = s.get(_gq_url(), headers=self._qs_headers(st, trace, st.get("cookie")), timeout=15)
+            d = _resp_json(r)
+            self._qs_absorb_cookie(st, r, s)
         data = d.get("data") or {}
         token = data.get("token")
         if not token:
+            _log(f"[qishui] get_qrcode failed: {str(d)[:160]}")
+            self._close_signer()
             raise ImportError_("获取汽水音乐登录二维码失败，请检查网络后重试")
-        # 不要用接口返回的 qrcode 图（内容指向已废弃的 sdk-next 页，扫码会 404）：
-        # 官方 PC 客户端 3.7+ 的二维码内容是 light/invoke/scan_login 页面，且必须用「汽水音乐」App 的扫一扫。
-        scan_url = "https://bff-pc.qishui.com/light/invoke/scan_login?" + urlencode({
-            "token": token, "os": "Windows", "computer_name": "Windows-PC",
-        })
-        return {"png": make_qr_png(scan_url, box_size=5, border=3), "state": {"token": token},
-                "hint": "请用【汽水音乐】App 扫码：打开 App → 右上角搜索 → 点搜索框右侧「扫一扫」并确认登录（抖音 App 的扫一扫无效）"}
-
-    def qr_poll(self, state):
-        s = self._qr_s or _new_session()
-        token = state.get("token", "")
-        q = {
-            "need_logo": "false", "need_short_url": "false", "is_frontier": "true",
-            "token": token, "is_new_login": "1", "next": "https://api.qishui.com",
-        }
-        b = {
-            "passport_jssdk_version": "2.4.13", "passport_jssdk_type": "normal",
-            "is_from_ttaccountsdk": "1", "aid": "386088", "iid": self._iid,
-        }
-        # 会话 Cookie（passport_csrf_token 等）原样带上；官方 PC 客户端还会把
-        # passport_csrf_token 镜像到 x-tt-passport-csrf-token 头，缺了容易被判签名异常。
-        cookie_map = {}
+        st["token"] = token
+        fr = data.get("is_frontier")
+        st["is_frontier"] = bool(fr) if fr is not None else False
         try:
-            cookie_map.update({k: v for k, v in (s.cookies.get_dict() or {}).items() if v})
+            st["expire_time"] = int(data.get("expire_time") or 0)
+        except (TypeError, ValueError):
+            st["expire_time"] = 0
+        # 二维码内容 = 服务端下发的 qrcode_index_url 原样（sdk-next 页）。
+        # 不能改写成 light/invoke/scan_login：那样手机只能上报「已扫码」，点确认后
+        # 服务端永远停在 scanned，电脑端拿不到 confirmed（手机却显示登录成功）。
+        # 浏览器直接打开这个地址报 404 是网页行为，官方 App 扫码不受影响。
+        idx_url = str(data.get("qrcode_index_url") or "").strip()
+        scan_url, url_kind = "", "scan_login"
+        try:
+            u = urlparse(idx_url)
+            if (u.scheme == "https" and (u.hostname or "").endswith("qishui.com")
+                    and "token=" in (u.query or "")):
+                scan_url, url_kind = idx_url, "index_url"
+        except Exception:
+            scan_url = ""
+        if not scan_url:
+            scan_url = "https://bff-pc.qishui.com/light/invoke/scan_login?" + urlencode({
+                "token": token, "os": "Windows", "computer_name": "Windows-PC",
+            })
+        _log(f"[qishui] qr created: signed={st['signed']} url={url_kind} "
+             f"frontier={st['is_frontier']} dev={st['device_id'][:4]}***")
+        return {"png": make_qr_png(scan_url, box_size=5, border=3),
+                "state": st,
+                "hint": "请用【汽水音乐】App 扫码并确认登录：打开汽水音乐 → 搜索页 → 点搜索框右侧「扫一扫」"
+                        "（抖音 App 扫这个码会提示 404）"}
+
+    # ── 二次身份验证（error_code=2046）────
+    def _qs_start_mfa(self, st, decision):
+        """登记 2046 决策并在安全页拉起官方二次验证组件，把验证窗口显示到屏幕中央。"""
+        signer, page = self._signer, self._signer_page
+        if signer is None or page is None:
+            return False
+        general = {
+            "device_id": st.get("device_id") or "", "install_id": st.get("install_id") or "",
+            "did": st.get("device_id") or "", "iid": st.get("install_id") or "",
+            "device_platform": "PC", "version_code": "3.5.2",
+        }
+        try:
+            signer.start_second_verify(page, decision, general)
+            signer.show_window(page)
+        except Exception as e:  # noqa: BLE001
+            _log(f"[qishui] start second verify failed: {type(e).__name__}: {e}")
+            return False
+        st["mfa_active"] = True
+        st["mfa_errors"] = 0
+        self._last_status = "scanned"
+        _log("[qishui] second verify window shown")
+        return True
+
+    def _qs_mfa_fail(self, st, msg):
+        """二次验证未完成（取消/失败/窗口被关）：收起窗口并给出可操作的错误提示。"""
+        st["mfa_active"] = False
+        self._last_status = "error"
+        try:
+            if self._signer is not None and self._signer_page is not None:
+                self._signer.hide_window(self._signer_page)
         except Exception:
             pass
-        h = {"User-Agent": UA_PC,
-             "Content-Type": "application/x-www-form-urlencoded",
-             "Accept": "application/json, text/javascript"}
-        csrf = cookie_map.get("passport_csrf_token") or cookie_map.get("passport_csrf_token_default") or ""
-        if csrf:
-            h["x-tt-passport-csrf-token"] = csrf
-        r = s.post("https://api.qishui.com/passport/web/check_qrconnect/", params=q, data=b,
-                   headers=h, timeout=15)
-        d = _resp_json(r)
-        data = d.get("data") or {}
-        # 错误码可能在外层（message=error）或 data 层
-        err_code = data.get("error_code")
-        if err_code in (None, ""):
-            err_code = d.get("error_code")
+        self._close_signer()
+        tail = f"：{msg}" if msg else ""
+        return {"status": "error",
+                "message": f"汽水音乐二次验证未完成{tail}。请点击「刷新二维码」重试，或改用「导入歌单」粘贴歌单分享链接"}
+
+    def _qs_mfa_tick(self, st):
+        """读取验证窗口状态。返回等待/失败结果；返回 None 表示验证已完成，可以重发确认。"""
+        signer, page = self._signer, self._signer_page
+        if signer is None or page is None:
+            return self._qs_mfa_fail(st, "安全验证窗口已关闭")
+        try:
+            m = signer.mfa_state(page) or {}
+            st["mfa_errors"] = 0
+        except Exception as e:  # noqa: BLE001
+            _log(f"[qishui] mfa state read failed: {type(e).__name__}: {e}")
+            n = int(st.get("mfa_errors") or 0) + 1
+            st["mfa_errors"] = n
+            if n >= 2:
+                # 验证窗口被用户关掉 / 页面崩了：明确报错，不要让界面永远停在「需要安全验证」
+                return self._qs_mfa_fail(st, "安全验证窗口已关闭")
+            m = {"state": "running"}
+        state = str(m.get("state") or "running")
+        if state in ("running", "none"):
+            return {"status": "scanned",
+                    "message": "需要安全验证：请在打开的浏览器窗口中完成身份验证（完成后电脑端会自动继续）"}
+        if state == "done":
+            result = m.get("result") if isinstance(m.get("result"), dict) else {}
+            if result.get("status") is True:
+                _log("[qishui] second verify ok -> resend check_qrconnect")
+                st["mfa_active"] = False
+                return None
+            return self._qs_mfa_fail(st, str(result.get("message") or "验证未完成"))
+        return self._qs_mfa_fail(st, str(m.get("message") or "验证组件异常"))
+
+    def qr_poll(self, state):
+        st = state if isinstance(state, dict) else {}
+        token = st.get("token", "")
+        now = time.monotonic()
+        resend = False
+        if st.get("mfa_active"):
+            # 二次验证进行中：先看验证窗口状态（本地读取，不受常规轮询节流限制）
+            mres = self._qs_mfa_tick(st)
+            if mres is not None:
+                return self._qs_finish(mres)
+            resend = True   # 用户已完成验证 → 带 biz_params 重发确认
+        # 会话内节流：同一 token 最小 2.5s 一次；限流冷却（5s）期间直接返回上次状态，不打扰服务端
+        if not resend and self._last_result is not None:
+            if now - self._last_poll_at < self._MIN_POLL_INTERVAL:
+                return self._last_result
+            if now < self._cooldown_until:
+                return self._last_result
+        dev = _qs_load_device()
+        st.setdefault("device_id", dev["device_id"])
+        st.setdefault("install_id", dev["install_id"])
+        st.setdefault("ms_token", _qs_ms_token())
+        st.setdefault("verify_portrait_id", f"{uuid.uuid4()}.login")
+        st.setdefault("is_frontier", False)
+        st.setdefault("cookie", "")
+        s = self._qr_s or _new_session()
+        signed = bool(st.get("signed")) and self._signer is not None and self._signer_page is not None
+        if resend and not signed:
+            st["mfa_active"] = False
+            return self._qs_finish(self._qs_mfa_fail(st, "安全验证窗口已关闭"))
+        if signed:
+            # 签名页自己维护浏览器 Cookie 罐，不能再手动塞 Cookie 头
+            st["cookie"] = ""
+        elif not st.get("cookie"):
+            try:
+                st["cookie"] = _qs_merge_cookie("", s.cookies.get_dict() or {})
+            except Exception:
+                pass
+        trace = uuid.uuid4().hex[:8]
+        params = self._qs_common_params(st, trace)
+        body_map = {
+            "is_frontier": "true" if st.get("is_frontier") else "false",
+            "is_new_login": "1",
+            "need_logo": "false",
+            "need_short_url": "false",
+            "next": "https://api.qishui.com",
+            "token": token,
+        }
+        if resend:
+            # 二次验证完成后的重发：查询参数 isResend=true，表单并入原决策的 biz_params
+            params["isResend"] = "true"
+            decision = st.get("mfa_decision") if isinstance(st.get("mfa_decision"), dict) else {}
+            biz = _qs_norm_biz_params(decision.get("biz_params"))
+            if not biz:
+                st["mfa_active"] = False
+                return self._qs_finish(self._qs_mfa_fail(st, "平台未返回验证凭据（biz_params）"))
+            body_map.update(biz)
+            body_str = urlencode(body_map)
+        else:
+            body_str = urlencode(sorted(body_map.items()))
+        headers = self._qs_headers(st, trace, None if signed else st.get("cookie"), body_str)
+        query = urlencode(sorted(params.items()))
+        poll_url = "https://api.qishui.com/passport/web/check_qrconnect/?" + query
+        self._last_poll_at = now
+        if signed:
+            try:
+                resp = self._signer.request(self._signer_page, "POST", poll_url, headers, body_str, timeout=15)
+            except Exception as e:  # noqa: BLE001
+                _log(f"[qishui] poll signer error: {type(e).__name__}: {e}")
+                return self._qs_finish({"status": "scanned" if self._last_status == "scanned" else "waiting",
+                                        "message": "正在同步登录状态，自动重试中…"})
+            try:
+                d = json.loads(str(resp.get("body") or ""))
+                if not isinstance(d, dict):
+                    raise ValueError("bad json")
+            except Exception:
+                return self._qs_finish({"status": "waiting", "message": "平台返回异常，正在自动重试…"})
+        else:
+            try:
+                r = s.post(poll_url, data=body_str, headers=headers, timeout=15)
+            except Exception as e:  # noqa: BLE001
+                _log(f"[qishui] poll network error: {type(e).__name__}: {e}")
+                return self._qs_finish({"status": "waiting", "message": "网络波动，正在自动重试…"})
+            self._qs_absorb_cookie(st, r, s)
+            try:
+                d = _resp_json(r)
+            except Exception:
+                return self._qs_finish({"status": "waiting", "message": "平台返回异常，正在自动重试…"})
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        # 错误码可能在外层（message=error）或 data 层；外层非 0 优先
+        err_code = d.get("error_code")
+        if err_code in (None, "", 0, "0"):
+            err_code = data.get("error_code")
         try:
             err_code = int(err_code or 0)
         except (TypeError, ValueError):
             err_code = 0
-        st = str(data.get("status") or "").lower()
-        desc = str(data.get("description") or (d.get("message") if d.get("message") not in (None, "", "success") else "") or "")
-        # 收集登录 Cookie：会话 jar + 响应体里的 session_cookie + Set-Cookie 的 sessionid 系
-        for k, v in _resp_cookies(r).items():
-            if v:
-                cookie_map[k] = v
+        raw_st = str(data.get("status") or "").strip().lower()
+        desc = str(data.get("description") or
+                   (d.get("message") if d.get("message") not in (None, "", "success") else "") or "")
+        log_key = (raw_st, err_code, desc[:40])
+        if log_key != self._last_log_key:
+            self._last_log_key = log_key
+            _log(f"[qishui] poll raw status={raw_st!r} err={err_code} desc={desc[:60]!r} "
+                 f"captcha={bool(d.get('captcha') or data.get('captcha'))} keys={sorted(data.keys())}")
+        cookie_map = _qs_cookie_map(st.get("cookie"))
+        if signed:
+            # 签名页的登录态在浏览器 Cookie 罐里（sessionid 等是 httpOnly，只能由浏览器读）
+            try:
+                for k, v in self._signer.cookies(self._signer_page).items():
+                    if v:
+                        cookie_map[k] = v
+            except Exception:
+                pass
         sc_body = data.get("session_cookie") or data.get("cookie") or ""
         if isinstance(sc_body, str) and sc_body:
-            for part in sc_body.split(";"):
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    if k.strip() and v.strip():
-                        cookie_map[k.strip()] = v.strip()
-        sc_hdr = r.headers.get("set-cookie", "") or ""
-        for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"):
-            val = _cookie_val(r, nm) or _cookie_from_header(sc_hdr, nm)
-            if val:
-                cookie_map[nm] = val
+            cookie_map.update(_qs_cookie_map(sc_body))
         has_sid = any(cookie_map.get(nm) for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"))
-
-        if err_code == 2046:
-            return {"status": "error", "message": "汽水音乐要求二次身份验证（2046），当前无法完成扫码登录；请改用「导入歌单」粘贴歌单分享链接"}
-        if err_code == 2156:
-            return {"status": "error", "message": f"汽水音乐安全校验未通过（错误码 2156 {desc}）。可稍后重试，或改用「导入歌单」粘贴歌单分享链接"}
-        if st in ("scanned", "2", "scanned_waiting_confirm"):
-            return {"status": "scanned", "message": "已扫码，请在汽水音乐 App 上点「确认登录」"}
-        if st in ("expired", "expire", "timeout", "4") or err_code == 2:
-            return {"status": "expired", "message": "二维码已失效，请点击「刷新二维码」"}
-        if st in ("canceled", "cancelled", "refused", "5"):
-            return {"status": "canceled", "message": "已取消登录，可重新扫码"}
         confirmed = (
-            st in ("confirmed", "3", "success", "ok", "logged_in")
+            raw_st in ("3", "confirmed", "success")
             or bool(data.get("logged_in"))
             or bool(sc_body)
         )
+
+        if err_code == 2046:
+            if not signed:
+                # 纯 HTTP 兜底路径（没有 Chrome/Edge）：没法渲染官方二次验证组件，只能明确提示
+                self._last_status = "error"
+                self._close_signer()
+                return self._qs_finish({"status": "error", "message": "汽水音乐要求二次身份验证（2046），电脑端无法自动完成；请稍后重试，或改用「导入歌单」粘贴歌单分享链接"})
+            # 2046：平台要求二次身份验证（短信/身份验证）。
+            # 官方做法：把决策交给安全页里的官方验证组件（ucWebSecondVerify）渲染验证界面，
+            # 用户在同一浏览器窗口里完成后，带原决策的 biz_params + isResend=true 重发确认。
+            decision = dict(d if isinstance(d, dict) else {})
+            decision.pop("data", None)
+            decision.update(data)
+            if not decision.get("verify_portrait_id"):
+                decision["verify_portrait_id"] = st.get("verify_portrait_id") or ""
+            st["mfa_decision"] = decision
+            _vurl = decision.get("url")
+            _vhost = urlparse(_vurl).hostname if isinstance(_vurl, str) else type(_vurl).__name__
+            _log(f"[qishui] 2046 second verify required: from={decision.get('verify_from')!r} "
+                 f"ways={str(decision.get('verify_ways'))[:100]} scene={str(decision.get('verify_scene_desc'))[:30]!r} "
+                 f"url={_vhost} ({'resend' if resend else 'first'})")
+            ok = self._qs_start_mfa(st, decision)
+            if ok:
+                msg = ("验证已提交，平台仍要求进一步验证：请在弹出的浏览器窗口中继续完成"
+                       if resend else
+                       "需要安全验证：请在打开的浏览器窗口中完成身份验证（完成后电脑端会自动继续）")
+                return self._qs_finish({"status": "scanned", "message": msg})
+            self._last_status = "error"
+            self._close_signer()
+            return self._qs_finish({"status": "error",
+                                    "message": "汽水音乐要求二次身份验证（2046），但本机无法打开安全验证窗口（需要 Chrome 或 Edge）；请改用「导入歌单」粘贴歌单分享链接"})
+        if err_code == 2 or raw_st in ("expired", "expire", "timeout", "4"):
+            self._last_status = "expired"
+            self._close_signer()
+            return self._qs_finish({"status": "expired", "message": "二维码已失效，请点击「刷新二维码」"})
+        if err_code == 7 and not confirmed:
+            # 平台限流（不是失败也不是二维码失效）：5 秒后再轮询，期间保留上次状态、绝不显示成失败
+            self._cooldown_until = time.monotonic() + self._RATE_LIMIT_COOLDOWN
+            if self._last_status == "scanned":
+                return self._qs_finish({"status": "scanned",
+                                        "message": "已扫码，请在手机上确认登录（正在同步登录状态，请稍候…）"})
+            return self._qs_finish({"status": "waiting", "message": "等待扫码…（自动重试中）"})
+        if err_code != 0 and not confirmed:
+            self._last_status = "error"
+            self._close_signer()
+            tip = ""
+            if err_code == 2156:
+                tip = "；请重试一次，仍不行请改用「导入歌单」粘贴歌单分享链接"
+            tail = f"：{desc}" if desc else ""
+            return self._qs_finish({"status": "error",
+                                    "message": f"汽水音乐登录失败（错误码 {err_code}{tail}）{tip}"})
         if confirmed:
             # 兼容：部分版本把 sessionid 直接放在响应体 data.sessionid / data.auth.sessionid
             auth_d = data.get("auth") if isinstance(data.get("auth"), dict) else {}
@@ -1298,19 +1835,46 @@ class QishuiAdapter:
             # 不跟随官方回调域名收割，就会出现「手机显示登录成功，电脑端却拿不到登录态」。
             redirect_url = str(data.get("redirect_url") or "")
             if not has_sid and redirect_url:
-                self._harvest_login_cookies(s, redirect_url, cookie_map)
+                if signed:
+                    # 用签名页的浏览器会话再走一跳回调，Cookie 才会落进该上下文
+                    try:
+                        self._signer.request(self._signer_page, "GET", redirect_url,
+                                             {"Accept": "application/json, text/javascript",
+                                              "Referer": "https://www.qishui.com/"}, None, timeout=15)
+                    except Exception as e:  # noqa: BLE001
+                        _log(f"[qishui] harvest redirect via signer failed: {type(e).__name__}: {e}")
+                    try:
+                        for k, v in self._signer.cookies(self._signer_page).items():
+                            if v:
+                                cookie_map[k] = v
+                    except Exception:
+                        pass
+                else:
+                    self._harvest_login_cookies(s, redirect_url, cookie_map)
                 has_sid = any(cookie_map.get(nm) for nm in ("sessionid", "sessionid_ss", "sid_guard", "sid_tt"))
             if not has_sid:
                 hint = "" if redirect_url else "（平台未返回登录回调地址，可能被风控）"
-                return {"status": "error",
-                        "message": f"汽水音乐已确认登录，但没拿到登录凭据{hint}，请重试或改用歌单分享链接导入"}
+                self._last_status = "error"
+                self._close_signer()
+                return self._qs_finish({"status": "error",
+                        "message": f"汽水音乐已确认登录，但没拿到登录凭据{hint}，请重试或改用歌单分享链接导入"})
+            st["cookie"] = _qs_merge_cookie(st.get("cookie"), cookie_map)
             cookie = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
             acct = self._me(cookie)
-            return {"status": "confirmed", "account": acct}
-        if err_code not in (0, 7):  # 7 是限流冷却，按等待处理
-            tail = f"：{desc}" if desc else ""
-            return {"status": "error", "message": f"汽水音乐登录失败（错误码 {err_code}{tail}）"}
-        return {"status": "waiting", "message": "等待扫码…"}
+            self._last_status = "confirmed"
+            self._close_signer()   # 登录完成，关闭无头浏览器释放内存
+            return self._qs_finish({"status": "confirmed", "account": acct})
+        if raw_st in ("scanned", "2", "scanned_waiting_confirm"):
+            self._last_status = "scanned"
+            return self._qs_finish({"status": "scanned", "message": "已扫码，请在汽水音乐 App 上点「确认登录」"})
+        if raw_st in ("canceled", "cancelled", "refused", "5"):
+            self._last_status = "canceled"
+            return self._qs_finish({"status": "canceled", "message": "已取消登录，可重新扫码"})
+        if self._last_status == "scanned":
+            # 已上报过「已扫码」，轮询偶发返回 new 时不要退回「等待扫码」误导用户
+            return self._qs_finish({"status": "scanned", "message": "已扫码，请在汽水音乐 App 上点「确认登录」"})
+        self._last_status = "waiting"
+        return self._qs_finish({"status": "waiting", "message": "等待扫码…"})
 
     def _harvest_login_cookies(self, s, redirect_url, cookie_map):
         """确认登录后跟一跳官方 redirect_url，从 Set-Cookie / 会话 jar 收割 sessionid 系 Cookie。"""
@@ -1318,14 +1882,15 @@ class QishuiAdapter:
             u = urlparse(redirect_url)
         except Exception:
             return
-        if u.scheme != "https" or u.hostname not in ("api.qishui.com", "bff-pc.qishui.com"):
+        host = u.hostname or ""
+        if u.scheme != "https" or not (host.endswith(".qishui.com") or host == "qishui.com" or host == "music.douyin.com"):
             return  # 只跟官方回调域名，避免把会话凭据发往未知站点
         cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
         h = {"User-Agent": UA_PC, "Accept": "application/json, text/javascript",
              "Referer": "https://www.qishui.com/"}
         if cookie_str:
             h["Cookie"] = cookie_str
-        if u.hostname == "api.qishui.com":
+        if host == "api.qishui.com":
             csrf = cookie_map.get("passport_csrf_token") or cookie_map.get("passport_csrf_token_default") or ""
             if csrf:
                 h["x-tt-passport-csrf-token"] = csrf

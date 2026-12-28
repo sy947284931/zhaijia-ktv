@@ -95,7 +95,7 @@
 
 ### Windows
 
-1. 下载发布页的 `宅家KTV by沈七.exe`
+1. 下载 [Releases 发布页](https://github.com/sy947284931/zhaijia-ktv/releases/latest) 的 `ZhaijiaKTV-byShenQi-v1.5.7-custom-r7.exe`（即「宅家KTV by沈七」）
 2. 双击运行。若本机之前装过麦动KTV，会直接沿用 `%LOCALAPPDATA%\MaidongKTVWin\` 里的曲库、缓存与歌单；
    新机器首次启动会提示下载曲库（约 430MB，解压后约 1GB）
 3. 搜歌 → 点歌 → 开唱；想导入自己的歌单 → 切到「歌单导入」页签

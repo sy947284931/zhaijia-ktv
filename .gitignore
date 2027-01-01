@@ -20,3 +20,6 @@ bundled_dlls/
 Thumbs.db
 .idea/
 .vscode/
+
+# Android 构建产物 / 调试签名（由 android/build_apk.sh 自动生成）
+android/zhaijia.keystore

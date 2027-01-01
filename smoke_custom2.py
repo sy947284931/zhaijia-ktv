@@ -6,6 +6,7 @@
 
 运行数据写到临时目录（隔离 config / playlists.db / 缓存目录），曲库 muse.db 复制一份。
 """
+import json
 import os
 import shutil
 import sys
@@ -174,6 +175,19 @@ def main():
           "缓存表支持 Ctrl/Shift 多选")
     rows = window.cache_table.rowCount()
     check(rows == 3, f"缓存表列出 3 个测试缓存文件（实际 {rows}）")
+    # 缓存搜索：按歌名/歌手实时过滤，清空恢复
+    window.cache_search.setText("测试歌曲B")
+    spin(app, 0.1)
+    check(window.cache_table.rowCount() == 1
+          and window.cache_table.item(0, 0).text() == "测试歌曲B"
+          and "筛选出 1 首" in window.cache_info_label.text(),
+          f"缓存搜索过滤并统计命中数: {window.cache_info_label.text()[:40]}")
+    window.cache_search.setText("未知歌手 测试歌曲B")
+    spin(app, 0.1)
+    check(window.cache_table.rowCount() == 1, "缓存搜索支持多关键词（歌名 + 歌手）")
+    window.cache_search.setText("")
+    spin(app, 0.1)
+    check(window.cache_table.rowCount() == 3, "清空缓存搜索恢复全部歌曲")
 
     orig_qmenu = win.QMenu
     orig_qmb = win.QMessageBox
@@ -404,6 +418,35 @@ def main():
         check(window._pl_ktv_song(window.pl_songs[0])["id"] == sid0, "可点播曲目反查曲库歌曲成功")
         check(window._pl_ktv_song(window.pl_songs[2]) is None, "未收录曲目不反查")
 
+        # 歌单内搜索：过滤右侧曲目、保留原序号、点歌按过滤后行定位
+        check(window.pl_search.placeholderText() == "在当前歌单里搜歌名 / 歌手",
+              "歌单页签有独立的曲目搜索框")
+        window.pl_search.setText("歌B")
+        spin(app, 0.1)
+        check(window.pl_table.rowCount() == 1 and window.pl_table.item(0, 1).text() == "歌B"
+              and window.pl_table.item(0, 0).text() == "2",
+              f"歌单搜索过滤并保留原序号: rows={window.pl_table.rowCount()}")
+        check("搜索「歌B」命中 1 首" in window.pl_title_label.text(),
+              f"歌单标题显示搜索命中数: {window.pl_title_label.text()}")
+        controller.current = {"id": "__now__", "title": "占位", "singer": ""}
+        controller.queue = []
+        ok_f = window._pl_order_row(0)
+        check(ok_f is True and any(s.get("id") == sid1 for s in controller.queue),
+              f"搜索过滤后点歌定位到被过滤出的歌: {[s.get('id') for s in controller.queue]}")
+        controller.queue = []
+        window.pl_search.setText("歌手C 歌C")
+        spin(app, 0.1)
+        check(window.pl_table.rowCount() == 1 and window.pl_table.item(0, 1).text() == "歌C",
+              "歌单搜索支持多关键词（歌名 + 歌手）")
+        window.pl_search.setText("不存在的歌")
+        spin(app, 0.1)
+        check(window.pl_table.rowCount() == 0 and "没有匹配" in window.pl_title_label.text(),
+              f"歌单搜索无结果提示: {window.pl_title_label.text()}")
+        window.pl_search.setText("")
+        spin(app, 0.1)
+        check(window.pl_table.rowCount() == 3 and "搜索「" not in window.pl_title_label.text(),
+              "清空歌单搜索恢复全部曲目")
+
         # 匹配进度信号处理
         window._on_pl_match_progress(p_a, 2, 1)
         spin(app, 0.05)
@@ -546,6 +589,60 @@ def main():
     finally:
         win.QMessageBox = orig_qmb
         FakeMB.answer = FakeMB.Yes
+
+    # ============================================================
+    print("\n== 2b. 历史 / 缓存 / 歌单搜索 ==", flush=True)
+    check(window.history_search.placeholderText() == "在历史记录里搜歌名 / 歌手",
+          "历史页签有独立的搜索框")
+    check(window.cache_search.placeholderText() == "在已缓存的歌里搜歌名 / 歌手",
+          "缓存页签有独立的搜索框")
+    check(window.pl_search.placeholderText() == "在当前歌单里搜歌名 / 歌手",
+          "歌单页签有独立的搜索框")
+    orig_hist = list(controller.played_history)
+    controller.played_history = [
+        {"id": "cloud:1", "title": "晴天", "singer": "周杰伦", "played_at": 1700000300},
+        {"id": "cloud:2", "title": "稻香", "singer": "周杰伦", "played_at": 1700000200},
+        {"id": "local:3", "title": "泡沫", "singer": "邓紫棋", "played_at": 1700000100},
+    ]
+    window._refresh_history()
+    check(window.history_table.rowCount() == 3, "历史表列出 3 条记录")
+    window.history_search.setText("周杰伦")
+    spin(app, 0.1)
+    check(window.history_table.rowCount() == 2
+          and [window.history_table.item(i, 0).text() for i in range(2)] == ["晴天", "稻香"],
+          "历史搜索按歌手过滤并保持时间倒序")
+    check("搜索「周杰伦」命中 2 首" in window.history_info_label.text(),
+          f"历史统计显示搜索命中数: {window.history_info_label.text()}")
+    window.history_search.setText("晴天")
+    spin(app, 0.1)
+    check(window.history_table.rowCount() == 1
+          and window.history_table.item(0, 0).text() == "晴天"
+          and window._history_song_at(0) and window._history_song_at(0).get("id") == "cloud:1",
+          "历史搜索定位到对应歌曲（行映射正确）")
+    controller.current = {"id": "__now__", "title": "占位", "singer": ""}
+    controller.queue = []
+    window._history_order(0)
+    check(any(s.get("id") == "cloud:1" for s in controller.queue),
+          "历史搜索过滤后双击点歌定位正确")
+    controller.queue = []
+    window.history_search.setText("邓紫棋")
+    spin(app, 0.1)
+    check(window.history_table.rowCount() == 1
+          and window.history_table.item(0, 3).text() == "本地"
+          and window._history_song_at(0).get("id") == "local:3",
+          "历史搜索按歌手匹配本地的歌")
+    window.history_search.setText("完全没有的歌")
+    spin(app, 0.1)
+    check(window.history_table.rowCount() == 0 and window._history_song_at(0) is None
+          and "命中 0 首" in window.history_info_label.text(),
+          "历史搜索无结果提示 0 首")
+    window.history_search.setText("")
+    spin(app, 0.1)
+    check(window.history_table.rowCount() == 3
+          and "搜索「" not in window.history_info_label.text(),
+          "清空历史搜索恢复全部记录")
+    controller.played_history = orig_hist
+    window._refresh_history()
 
     # ============================================================
     print("\n== 3. 扫码登录弹窗（假会话，验证流程） ==", flush=True)
@@ -1345,6 +1442,744 @@ def main():
     dlg_qs = win.QRLoginDialog(FakeSession(), "qishui", window)
     check(dlg_qs._timer.interval() >= 2500, f"汽水初始轮询间隔 ≥2.5s 防限流: {dlg_qs._timer.interval()}ms")
     dlg_qs._stop()
+
+    # ============================================================
+    print("\n== 8. 歌单批量缓存 + 源池 v1.5.8 ==", flush=True)
+    import requests as _rq8
+    check(core.DEFAULT_HOSTS[:1] == ["http://w345.my"] and len(core.DEFAULT_HOSTS) == 8
+          and "http://b.sktv.top" in core.DEFAULT_HOSTS and "http://z.w345.my" in core.DEFAULT_HOSTS,
+          f"源池 8 源轮转：w345.my 主源 + 开源分支收录的 b.sktv.top / z.w345.my: {core.DEFAULT_HOSTS}")
+    _e404 = _rq8.exceptions.HTTPError("404")
+    _e404.response = type("R", (), {"status_code": 404})()
+    _e500 = _rq8.exceptions.HTTPError("500")
+    _e500.response = type("R", (), {"status_code": 500})()
+    check(core.is_source_dead_error(core.AnnouncementFileError("a"))
+          and core.is_source_dead_error(_e404) and not core.is_source_dead_error(_e500),
+          "源已死判据：公告文件 / 403 / 404 / 410 免费换源，500 等仍计尝试次数")
+
+    # 源已死免费换源 + 沉底轮转（模拟：404 → 公告 → 成功）
+    _calls = {"resolve": 0, "download": 0}
+    _ctl2 = win.Controller(dict(cfg))
+    _ctl2.ensure_and_play = lambda song: None
+    _ctl2.resolver.hosts = ["http://dead1", "http://dead2", "http://good"]
+
+    def _fake_resolve(musicno, resolution="720"):
+        _calls["resolve"] += 1
+        _ctl2.resolver.last_host = _ctl2.resolver.hosts[0]
+        return f"http://cdn.example/{musicno}.ts"
+
+    def _fake_download(url, dest, on_progress=None, logger=None):
+        _calls["download"] += 1
+        if _calls["download"] == 1:
+            raise _e404
+        if _calls["download"] == 2:
+            raise core.AnnouncementFileError("announce")
+        with open(dest, "wb") as f:
+            f.write(b"\x47" * 4096)
+        return 4096
+
+    _ctl2.resolver.resolve = _fake_resolve
+    _orig_dl = core.download_song
+    core.download_song = _fake_download
+    try:
+        _fsong = {"id": "smoke_r9_fake", "musicno": "1234567",
+                  "filename": "1234567.ts", "title": "模拟歌", "singer": "模拟"}
+        _ctl2._download_worker(_fsong, False)
+    finally:
+        core.download_song = _orig_dl
+    check(_calls == {"resolve": 3, "download": 3},
+          f"下载遇到 404/公告免费换源重试 3 轮成功: {_calls}")
+    check(os.path.isfile(os.path.join(fake_cache, "1234567.ts")), "换源重试后文件成功落盘")
+    try:
+        os.remove(os.path.join(fake_cache, "1234567.ts"))
+    except OSError:
+        pass
+
+    # 页面按钮
+    check(hasattr(window, "pl_cache_btn") and window.pl_cache_btn.text() == "缓存歌单"
+          and hasattr(window, "pl_cache_stop_btn") and window.pl_cache_stop_btn.text() == "停止缓存",
+          "歌单页有「缓存歌单」「停止缓存」按钮")
+    check(window.pl_cache_stop_btn.isHidden(), "未缓存时「停止缓存」按钮隐藏")
+
+    if have_db and len(ktv) >= 2:
+        from PySide6.QtWidgets import QApplication as _QA
+        _app8 = _QA.instance()
+        window.pl_current_playlist_id = p_a
+        window.pl_search.setText("")
+        window._pl_show_playlist(p_a)
+        spin(_app8, 0.1)
+        _song0 = window._pl_ktv_song(window.pl_songs[0])
+        _song1 = window._pl_ktv_song(window.pl_songs[1])
+        _f0 = controller.cache_path(_song0)
+        _f1 = controller.cache_path(_song1)
+        _ids = {_song0["id"], _song1["id"]}
+        for _f in (_f0, _f1):
+            try:
+                os.remove(_f)
+            except OSError:
+                pass
+        _res_calls = []
+
+        def _fake_res8(musicno, resolution="720"):
+            _res_calls.append(musicno)
+            return f"http://cdn.example/{musicno}.ts"
+
+        def _fake_dl8(url, dest, on_progress=None, logger=None):
+            with open(dest, "wb") as f:
+                f.write(b"\x47" * 2048)
+            if on_progress:
+                on_progress(1024, 2048)
+                on_progress(2048, 2048)
+            return 2048
+
+        _orig_res8 = controller.resolver.resolve
+        _orig_dl8 = core.download_song
+        controller.resolver.resolve = _fake_res8
+        core.download_song = _fake_dl8
+        try:
+            win.QMessageBox = FakeMB
+            FakeMB.answer = FakeMB.Yes
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            check(not window.pl_cache_btn.isEnabled() and not window.pl_cache_stop_btn.isHidden(),
+                  "开始缓存后禁用「缓存歌单」并显示「停止缓存」")
+            spin(_app8, 0.1)
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 10:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            _qs = [c for c in FakeMB.calls if c[0] == "question"]
+            check(_qs and "歌单甲" in _qs[-1][2] and f"{len(_ids)} 首" in _qs[-1][2]
+                  and "已缓存会自动跳过" in _qs[-1][2],
+                  f"缓存前弹确认框（歌单名/数量/跳过说明）: {_qs[-1][2][:46] if _qs else ''}")
+            check(os.path.isfile(_f0) and os.path.isfile(_f1)
+                  and set(_res_calls) == {_song0["musicno"], _song1["musicno"]},
+                  f"歌单可点播歌曲全部下载到缓存目录: {[os.path.basename(_f0), os.path.basename(_f1)]}")
+            check("缓存完成：成功 2 首" in window.pl_cache_label.text()
+                  and "跳过已缓存 0 首" in window.pl_cache_label.text()
+                  and "失败 0 首" in window.pl_cache_label.text(),
+                  f"缓存完成后显示汇总: {window.pl_cache_label.text()}")
+            check(window.pl_cache_btn.isEnabled() and window.pl_cache_stop_btn.isHidden(),
+                  "缓存完成后恢复按钮状态")
+            _infos = [c for c in FakeMB.calls if c[0] == "information"]
+            check(not _infos,
+                  f"r12：缓存完成后不再弹窗提示（information 次数={len(_infos)}）")
+            check("缓存完成：成功 2 首" in window.statusBar().currentMessage(),
+                  f"缓存完成后状态栏显示汇总: {window.statusBar().currentMessage()}")
+            _cache_names = [f for f in os.listdir(fake_cache)]
+            check(os.path.basename(_f0) in _cache_names and os.path.basename(_f1) in _cache_names
+                  and window.cache_table.rowCount() >= 2,
+                  f"「我的缓存」刷新后能看到新下载的歌: rows={window.cache_table.rowCount()}")
+
+            # ── r11：歌单缓存 → 我的缓存 / 歌单「已缓存」标记 实时同步 ──
+            _cache_titles = [window.cache_table.item(r, 0).text()
+                             for r in range(window.cache_table.rowCount())
+                             if window.cache_table.item(r, 0) is not None]
+            check(_song0.get("title", "") in _cache_titles and _song1.get("title", "") in _cache_titles,
+                  f"歌单缓存完的歌出现在「我的缓存」列表: {[t for t in _cache_titles if t in (_song0.get('title'), _song1.get('title'))]}")
+            check(window.pl_table.item(0, 3).text() == "✓ 已缓存"
+                  and window.pl_table.item(1, 3).text() == "✓ 已缓存",
+                  f"歌单页对应行标记为已缓存: {[window.pl_table.item(r, 3).text() for r in range(2)]}")
+            check("已缓存 2 首" in window.pl_title_label.text(),
+                  f"歌单标题显示已缓存数量: {window.pl_title_label.text()}")
+
+            # 逐首实时同步：第一首下完、第二首还在下载时，「我的缓存」和歌单标记已经更新
+            os.remove(_f0)
+            os.remove(_f1)
+            window._refresh_cache_table()
+            window._refresh_playlist_tree(keep_selection=True)
+            window.pl_current_playlist_id = p_a
+            window._pl_show_playlist(p_a)
+            window.tabs.setCurrentWidget(window.pl_tab)
+            spin(_app8, 0.1)
+            _titles_before = [window.cache_table.item(r, 0).text()
+                              for r in range(window.cache_table.rowCount())
+                              if window.cache_table.item(r, 0) is not None]
+            check(_song0["title"] not in _titles_before and _song1["title"] not in _titles_before
+                  and window.pl_table.item(0, 3).text() == "✓ 可点播",
+                  "缓存前「我的缓存」无这两首、歌单状态为可点播")
+            import threading as _th8
+            _gate8 = _th8.Event()
+            _seen8 = _th8.Event()
+
+            def _fake_dl_gate(url, dest, on_progress=None, logger=None):
+                if _seen8.is_set():
+                    _gate8.wait(5)
+                with open(dest, "wb") as f:
+                    f.write(b"\x47" * 2048)
+                _seen8.set()
+                return 2048
+
+            core.download_song = _fake_dl_gate
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            _t0 = time.time()
+            while not _seen8.is_set() and time.time() - _t0 < 5:
+                spin(_app8, 0.03)
+            spin(_app8, 0.3)
+            _still_running = controller.is_playlist_caching()
+            _titles_mid = [window.cache_table.item(r, 0).text()
+                           for r in range(window.cache_table.rowCount())
+                           if window.cache_table.item(r, 0) is not None]
+            check(_still_running and _song0["title"] in _titles_mid,
+                  f"歌单仍在缓存中时，第一首已实时出现在「我的缓存」（运行中={_still_running}）")
+            check(window.pl_table.item(0, 3).text() == "✓ 已缓存"
+                  and "已缓存 1 首" in window.pl_title_label.text(),
+                  f"歌单仍在缓存中时，第一首行已标已缓存、标题计数实时更新: {window.pl_title_label.text()}")
+            _gate8.set()
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 10:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            check(os.path.isfile(_f0) and os.path.isfile(_f1)
+                  and "已缓存 2 首" in window.pl_title_label.text()
+                  and window.pl_table.item(1, 3).text() == "✓ 已缓存",
+                  "第二首下完后「我的缓存」与歌单标记全部同步完成")
+            core.download_song = _fake_dl8
+
+            # 再点一次：全部已缓存 → 直接提示无需下载，不再取址（也不弹窗）
+            _res_calls.clear()
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            spin(_app8, 0.2)
+            _infos = [c for c in FakeMB.calls if c[0] == "information"]
+            check(not _res_calls and not _infos
+                  and "已全部缓存" in window.pl_cache_label.text()
+                  and "无需重复下载" in window.statusBar().currentMessage(),
+                  f"全部已缓存时不重复下载、不弹窗，仅标签/状态栏提示: {window.pl_cache_label.text()}")
+
+            # 删掉其中一首的缓存再点：自动跳过已缓存，只下缺的那首
+            os.remove(_f1)
+            _res_calls.clear()
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 10:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            _qs = [c for c in FakeMB.calls if c[0] == "question"]
+            check(_qs and "其中 1 首已缓存会自动跳过，本次需下载 1 首" in _qs[-1][2],
+                  f"部分已缓存时确认框说明跳过数量: {_qs[-1][2][:60] if _qs else ''}")
+            check(len(_res_calls) == 1 and os.path.isfile(_f1),
+                  f"自动跳过已缓存只下载缺少的 1 首（取址 {len(_res_calls)} 次）")
+            check("缓存完成：成功 1 首" in window.pl_cache_label.text()
+                  and "跳过已缓存 1 首" in window.pl_cache_label.text(),
+                  f"部分缓存汇总正确: {window.pl_cache_label.text()}")
+
+            # 停止缓存：下载进行中调用「停止缓存」→ 丢弃 .part、不计失败、状态为已停止
+            os.remove(_f0)
+            os.remove(_f1)
+            _res_calls.clear()
+
+            def _fake_dl_slow(url, dest, on_progress=None, logger=None):
+                with open(dest + ".part", "wb") as f:
+                    f.write(b"\x47" * 512)
+                for _k in range(1, 41):
+                    time.sleep(0.02)
+                    if on_progress:
+                        on_progress(_k * 25, 1000)
+                os.replace(dest + ".part", dest)
+                return 1000
+
+            core.download_song = _fake_dl_slow
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            spin(_app8, 0.25)
+            check(not window.pl_cache_stop_btn.isHidden()
+                  and "缓存中" in window.pl_cache_label.text(),
+                  f"缓存进行中显示进度: {window.pl_cache_label.text()[:44]}")
+            window._pl_cache_stop()
+            spin(_app8, 0.05)
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 10:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            check(window.pl_cache_label.text().startswith("已停止缓存")
+                  and window.pl_cache_btn.isEnabled() and window.pl_cache_stop_btn.isHidden(),
+                  f"停止缓存后显示已停止并恢复按钮: {window.pl_cache_label.text()}")
+            check(not os.path.exists(_f0) and not os.path.exists(_f0 + ".part")
+                  and not os.path.exists(_f1),
+                  "停止缓存后当前文件与 .part 清理干净，不再继续下一首")
+            check(not any(c[0] == "information" and "没下载成功" in c[2] for c in FakeMB.calls),
+                  "用户主动停止不弹失败提示")
+
+            # 下载失败：记录失败歌名，结果写在标签/悬停提示/状态栏，不弹窗
+            os.remove(_f0) if os.path.exists(_f0) else None
+            os.remove(_f1) if os.path.exists(_f1) else None
+
+            def _fake_res_fail(musicno, resolution="720"):
+                _res_calls.append(musicno)
+                raise core.ResolveError("模拟源站全挂")
+
+            controller.resolver.resolve = _fake_res_fail
+            _res_calls.clear()
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 20:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            _infos = [c for c in FakeMB.calls if c[0] == "information"]
+            check("失败 2 首" in window.pl_cache_label.text() and not _infos,
+                  f"全部失败时汇总失败数且不弹窗: {window.pl_cache_label.text()}")
+            check(_song0.get("title", "") in window.pl_cache_label.toolTip()
+                  and _song1.get("title", "") in window.pl_cache_label.toolTip()
+                  and "失败 2 首" in window.statusBar().currentMessage()
+                  and "没下载成功" in window.statusBar().currentMessage(),
+                  f"失败歌名写在标签悬停提示与状态栏: {window.statusBar().currentMessage()[:60]}")
+            check(not os.path.exists(_f0) and not os.path.exists(_f1),
+                  "下载失败不会留下缓存文件")
+
+            # r12：文件已经落盘但下载收尾报错 → 不能算失败（明明已下载却又提示失败）
+            def _fake_res_ok(musicno, resolution="720"):
+                _res_calls.append(musicno)
+                return f"http://cdn.example/{musicno}.ts"
+
+            def _fake_dl_write_then_raise(url, dest, on_progress=None, logger=None):
+                with open(dest, "wb") as f:
+                    f.write(b"\x47" * 2048)
+                raise OSError("模拟下载落盘后收尾报错")
+
+            controller.resolver.resolve = _fake_res_ok
+            core.download_song = _fake_dl_write_then_raise
+            FakeMB.calls.clear()
+            window._pl_cache_selected_playlist()
+            _t0 = time.time()
+            while controller.is_playlist_caching() and time.time() - _t0 < 20:
+                spin(_app8, 0.05)
+            spin(_app8, 0.3)
+            check("成功 2 首" in window.pl_cache_label.text()
+                  and "失败 0 首" in window.pl_cache_label.text()
+                  and not any(c[0] == "information" for c in FakeMB.calls),
+                  f"文件已落盘时即便收尾报错也按成功计，不误报失败: {window.pl_cache_label.text()}")
+            _titles_after = [window.cache_table.item(r, 0).text()
+                             for r in range(window.cache_table.rowCount())
+                             if window.cache_table.item(r, 0) is not None]
+            check(_song0.get("title", "") in _titles_after
+                  and _song1.get("title", "") in _titles_after
+                  and window.pl_table.item(0, 3).text() == "✓ 已缓存"
+                  and "已缓存 2 首" in window.pl_title_label.text(),
+                  f"落盘成功的歌同步进「我的缓存」并标记已缓存: {window.pl_cache_label.text()}")
+        finally:
+            controller.resolver.resolve = _orig_res8
+            core.download_song = _orig_dl8
+            FakeMB.answer = FakeMB.Yes
+            win.QMessageBox = orig_qmb
+            # 清理本段产生的缓存文件，避免影响后续用例
+            for _f in (_f0, _f1):
+                try:
+                    os.remove(_f)
+                except OSError:
+                    pass
+            window._refresh_cache_table()
+
+    # ============================================================
+    print("\n== 9. 扫码点歌（同步上游 v1.5.8）==", flush=True)
+    import requests as _rq
+
+    check(cfg.get("remote_enabled", True) is True, "配置默认开启扫码点歌（remote_enabled=True）")
+    check(hasattr(window, "btn_remote") and window.btn_remote.text() == "扫码点歌",
+          "顶栏有「扫码点歌」入口按钮")
+    check(hasattr(window, "remote_check") and window.remote_check.isChecked(),
+          "设置页有「开启扫码点歌」开关且默认勾选")
+    check(isinstance(win.lan_ip(), str) and win.lan_ip().count(".") == 3,
+          f"能取到本机局域网地址: {win.lan_ip()}")
+    controller.queue = []
+    controller.current = None
+    url = window._start_remote() or window.remote.url
+    check(bool(url) and url.startswith("http://") and str(window.remote.port) in url
+          and window.remote.ip in url,
+          f"扫码点歌服务启动并返回实际地址: {url}")
+    pix = win.qr_pixmap(url, 320)
+    check(not pix.isNull() and pix.width() == 320, "二维码按实际地址生成（320px）")
+    sess = _rq.Session()
+    sess.trust_env = False
+    try:
+        r = sess.get(url, timeout=10)
+        check(r.status_code == 200 and "宅家KTV" in r.text and "手机点歌" in r.text,
+              "手机点歌页可访问（含品牌与功能文案）")
+        if have_db:
+            r = sess.get(url + "api/hot", timeout=15)
+            hot_j = r.json() if r.status_code == 200 else {}
+            check(r.status_code == 200 and bool(hot_j.get("songs")),
+                  f"热门歌曲接口返回歌曲: {len(hot_j.get('songs') or [])} 首")
+            r = sess.get(url + "api/search", params={"q": "偏爱"}, timeout=20)
+            s_j = r.json() if r.status_code == 200 else {}
+            songs = s_j.get("songs") or []
+            check(r.status_code == 200 and bool(songs), f"手机搜索接口有结果: {len(songs)} 首")
+            if len(songs) >= 2:
+                target, target2 = songs[0], songs[1]
+                r = sess.post(url + "api/order", json={"id": target["id"]}, timeout=15)
+                j = r.json()
+                spin(app, 0.1)
+                in_q = any(s["id"] == target["id"] for s in controller.queue)
+                is_cur = bool(controller.current and controller.current["id"] == target["id"])
+                check(r.status_code == 200 and j.get("ok") and (in_q or is_cur),
+                      f"手机点歌成功进入队列/播放: {target.get('title')}")
+                r = sess.post(url + "api/order", json={"id": target2["id"]}, timeout=15)
+                j2 = r.json()
+                spin(app, 0.1)
+                check(j2.get("ok") and any(s["id"] == target2["id"] for s in controller.queue),
+                      f"连点第二首进入已点列表: {target2.get('title')}")
+                r = sess.get(url + "api/queue", timeout=10)
+                qj = r.json()
+                check(r.status_code == 200 and (qj.get("current") or qj.get("queue")),
+                      "已点列表接口返回当前/队列")
+                r = sess.post(url + "api/remove", json={"id": target2["id"]}, timeout=10)
+                spin(app, 0.1)
+                check(r.status_code == 200 and r.json().get("ok")
+                      and not any(s["id"] == target2["id"] for s in controller.queue),
+                      "手机删除已点歌曲生效")
+                # ── r10：手机点歌升级（点歌人 / 切歌 / 原唱开关 / 调顺序） ──
+                page = sess.get(url, timeout=10).text
+                check(all(k in page for k in ("切歌", "原唱", "/api/skip", "/api/vocal",
+                                              "/api/move", "点歌人", "改名", "歌友")),
+                      "手机点歌页含切歌/原唱开关/调顺序/点歌人改名入口")
+                # 当前正在播的 target 是没填名字点的 → 系统随机分配「歌友XXXX」
+                qj = sess.get(url + "api/queue", timeout=10).json()
+                cur_by = (qj.get("current") or {}).get("by", "")
+                check((qj.get("current") or {}).get("id") == target["id"]
+                      and cur_by.startswith("歌友") and len(cur_by) >= 6,
+                      f"未填用户名点歌时系统随机分配点歌人: {cur_by}")
+                check("vocal_original" in qj and qj.get("vocal_original") is True,
+                      "已点接口返回原唱开关状态（默认原唱开）")
+                spin(app, 0.05)
+                window._refresh_now()
+                check(cur_by in window.now_label.text() and "点" in window.now_label.text(),
+                      f"电脑端正在播放显示点歌人: {window.now_label.text()}")
+                if len(songs) >= 3:
+                    t3 = songs[2]
+                    r = sess.post(url + "api/order",
+                                  json={"id": target2["id"], "user": "小明"}, timeout=15)
+                    j_ming = r.json()
+                    r = sess.post(url + "api/order",
+                                  json={"id": t3["id"], "user": "  "}, timeout=15)
+                    j_anon = r.json()
+                    spin(app, 0.05)
+                    qj = sess.get(url + "api/queue", timeout=10).json()
+                    qlist = qj.get("queue") or []
+                    check(j_ming.get("ok") and j_ming.get("by") == "小明"
+                          and len(qlist) >= 2 and qlist[0].get("id") == target2["id"]
+                          and qlist[0].get("by") == "小明",
+                          "指定用户名点歌：已点列表记录点歌人「小明」")
+                    anon_by = j_anon.get("by") or ""
+                    check(j_anon.get("ok") and anon_by.startswith("歌友")
+                          and len(qlist) >= 2 and qlist[1].get("by") == anon_by,
+                          f"用户名留空点歌：系统随机分配点歌人 {anon_by}")
+                    check(controller.order_owner.get(target2["id"]) == "小明"
+                          and controller.order_owner.get(t3["id"]) == anon_by,
+                          "控制器记录每首歌的点歌人")
+                    window._refresh_queue()
+                    spin(app, 0.05)
+                    _it0 = window.queue_list.item(0)
+                    _it1 = window.queue_list.item(1)
+                    it0 = _it0.text() if _it0 is not None else ""
+                    it1 = _it1.text() if _it1 is not None else ""
+                    check("小明 点" in it0 and (anon_by + " 点") in it1,
+                          f"电脑端已点列表显示点歌人: {it0} / {it1}")
+                    r = sess.post(url + "api/move", json={"id": t3["id"], "dir": -1}, timeout=10)
+                    jm = r.json()
+                    spin(app, 0.05)
+                    ids_now = [s["id"] for s in controller.queue]
+                    check(r.status_code == 200 and jm.get("ok") and jm.get("moved")
+                          and ids_now[:2] == [t3["id"], target2["id"]],
+                          "手机上调顺序：第 2 首上移到下一首")
+                    qj = sess.get(url + "api/queue", timeout=10).json()
+                    check([s.get("id") for s in (qj.get("queue") or [])][:2]
+                          == [t3["id"], target2["id"]]
+                          and qj["queue"][0].get("by") == anon_by,
+                          "调序后点歌人跟着歌曲走")
+                    r = sess.post(url + "api/move", json={"id": t3["id"], "dir": -1}, timeout=10)
+                    jm2 = r.json()
+                    check(jm2.get("ok") and not jm2.get("moved")
+                          and "第一位" in jm2.get("message", ""),
+                          "已在第一位再上移：提示已到顶且顺序不变")
+                    r = sess.post(url + "api/move", json={"id": target2["id"], "to": 0}, timeout=10)
+                    jm3 = r.json()
+                    spin(app, 0.05)
+                    check(jm3.get("ok") and jm3.get("moved")
+                          and [s["id"] for s in controller.queue][:2] == [target2["id"], t3["id"]],
+                          "手机上调顺序：支持直接移动到指定位（to=0）")
+                    r = sess.post(url + "api/move", json={"id": "no-such-id", "dir": -1}, timeout=10)
+                    check(r.status_code == 404 and not r.json().get("ok"),
+                          "调整不在已点列表里的歌：返回 404 失败")
+                    window._refresh_queue()
+                    window.queue_list.setCurrentRow(1)
+                    window._queue_move(-1)
+                    spin(app, 0.05)
+                    check([s["id"] for s in controller.queue][:2] == [t3["id"], target2["id"]],
+                          "电脑端已点列表「上移」生效")
+                    window._refresh_queue()
+                    window.queue_list.setCurrentRow(0)
+                    window._queue_move(-1)
+                    spin(app, 0.05)
+                    check([s["id"] for s in controller.queue][:2] == [t3["id"], target2["id"]],
+                          "电脑端已点列表已在顶再上移不变")
+                    # 原唱开关
+                    r = sess.post(url + "api/vocal", json={"original": False}, timeout=10)
+                    jv = r.json()
+                    spin(app, 0.1)
+                    check(r.status_code == 200 and jv.get("ok") and jv.get("vocal_original") is False
+                          and cfg.get("vocal_original") is False
+                          and window.btn_vocal.text() == "伴唱",
+                          "手机切伴唱：配置与电脑端「原唱/伴唱」按钮同步")
+                    qj = sess.get(url + "api/queue", timeout=10).json()
+                    check(qj.get("vocal_original") is False,
+                          "切伴唱后已点接口读到原唱开关关闭")
+                    r = sess.post(url + "api/vocal", json={}, timeout=10)
+                    jv2 = r.json()
+                    spin(app, 0.1)
+                    check(jv2.get("ok") and jv2.get("vocal_original") is True
+                          and cfg.get("vocal_original") is True
+                          and window.btn_vocal.text() == "原唱",
+                          "手机再次点击原唱开关：切回原唱并同步电脑端按钮")
+                    # 切歌
+                    cur_before = controller.current["id"]
+                    next_before = controller.queue[0]["id"] if controller.queue else None
+                    owner_before = controller.order_owner.get(next_before)
+                    r = sess.post(url + "api/skip", json={"id": cur_before}, timeout=10)
+                    js = r.json()
+                    spin(app, 0.1)
+                    check(r.status_code == 200 and js.get("ok") and next_before is not None
+                          and controller.current["id"] == next_before
+                          and controller.current_owner == owner_before
+                          and all(s["id"] != next_before for s in controller.queue),
+                          "手机切歌：当前歌切到已点列表第一首，点歌人跟着走")
+                    r = sess.post(url + "api/skip", json={"id": cur_before}, timeout=10)
+                    js2 = r.json()
+                    check(not js2.get("ok") and "已经切" in js2.get("message", ""),
+                          "旧歌 id 再点切歌：提示已切走，不会连切两首")
+                    controller.clear_queue()
+                    cur_now = controller.current["id"] if controller.current else ""
+                    r = sess.post(url + "api/skip", json={"id": cur_now}, timeout=10)
+                    spin(app, 0.1)
+                    check(r.json().get("ok") and controller.current is None,
+                          "已点列表为空时切歌：停止播放")
+                    r = sess.post(url + "api/skip", json={}, timeout=10)
+                    js3 = r.json()
+                    check(not js3.get("ok") and "没有在播放" in js3.get("message", ""),
+                          "当前没有播放时切歌：给出明确提示")
+            r = sess.post(url + "api/order", json={"id": "no-such-id"}, timeout=10)
+            check(r.status_code == 404 and not r.json().get("ok"), "不存在的歌曲点歌返回明确失败")
+            r = sess.post(url + "api/order", data="not-json", timeout=10)
+            check(r.status_code == 400 and not r.json().get("ok"), "非法请求体返回 400")
+            r = sess.get(url + "api/nope", timeout=10)
+            check(r.status_code == 404, "未知接口返回 404")
+        # 关闭开关 → 保存后服务停止；重新勾选 → 再次启动
+        window.remote_check.setChecked(False)
+        window._save_settings()
+        spin(app, 0.1)
+        check(window.remote.url is None and cfg.get("remote_enabled") is False,
+              "设置里关闭扫码点歌后服务停止且写入配置")
+        window.remote_check.setChecked(True)
+        window._save_settings()
+        spin(app, 0.1)
+        check(bool(window.remote.url) and cfg.get("remote_enabled") is True,
+              "重新勾选并保存后服务自动恢复")
+        # 服务起停
+        window.remote.stop()
+        check(window.remote.url is None, "服务停止后 url 清空")
+        try:
+            sess.get(url, timeout=3)
+            still_up = True
+        except _rq.RequestException:
+            still_up = False
+        check(not still_up, "服务停止后端口不再响应")
+        url2 = window.remote.start()
+        check(bool(url2) and sess.get(url2, timeout=10).status_code == 200, "服务可重新启动")
+        controller.queue = []
+        controller.current = None
+    finally:
+        try:
+            window.remote.stop()
+        except Exception:
+            pass
+
+    # ============================================================
+    print("\n== 16. 源站点查看 / 检测 / 自定义源池（r13）==", flush=True)
+    check(hasattr(window, "b_sources") and hasattr(window, "sources_label")
+          and "默认源池：8 个" in window.sources_label.text(),
+          f"设置页有「查看 / 检测源站点」入口并显示默认源池数: {window.sources_label.text()}")
+    check(not window._saved_source_hosts(), "默认配置没有自定义源池")
+    _sdlg = win.SourceDialog(list(core.DEFAULT_HOSTS), parent=window)
+    check(_sdlg.table.rowCount() == 8 and _sdlg.table.columnCount() == 6,
+          f"源站点弹窗列出 8 个默认源站 6 列: rows={_sdlg.table.rowCount()}")
+    check(_sdlg.table.item(0, 1).text() == "http://w345.my"
+          and _sdlg.table.item(0, 2).text() == "默认"
+          and _sdlg.table.item(0, 3).text() == "未检测",
+          f"源站行内容: host={_sdlg.table.item(0,1).text()} 状态={_sdlg.table.item(0,3).text()}")
+    ok_add, msg_bad = _sdlg._add_host("   ")
+    check(not ok_add and "格式" in msg_bad, f"非法源站地址拒绝添加: {msg_bad}")
+    ok_add, msg_dup = _sdlg._add_host("w345.my")
+    check(not ok_add and "已在列表" in msg_dup, f"重复源站拒绝添加: {msg_dup}")
+    ok_add, msg_add = _sdlg._add_host("my.source.example:8080/path?x=1")
+    check(ok_add and _sdlg.table.rowCount() == 9
+          and _sdlg.result_hosts()[-1] == "http://my.source.example:8080"
+          and _sdlg.table.item(8, 2).text() == "自定义",
+          f"添加自定义源站并规范化地址: {_sdlg.result_hosts()[-1]}")
+    _sdlg._reload_table(keep_row=8)
+    _sdlg._move_row(8, -1)
+    check(_sdlg.result_hosts()[7] == "http://my.source.example:8080"
+          and _sdlg.result_hosts()[8] == "http://z.w345.my",
+          f"源站上移调整优先级: {_sdlg.result_hosts()[7:9]}")
+    _sdlg._move_row(7, 1)
+    check(_sdlg.result_hosts()[7] == "http://z.w345.my", "源站下移恢复顺序")
+    _sdlg._remove_row(8)
+    check(_sdlg.table.rowCount() == 8 and _sdlg.result_hosts() == list(core.DEFAULT_HOSTS),
+          "删除自定义源站后恢复默认 8 源")
+    _sdlg._add_host("http://probe.example")
+    _sdlg._reset_default()
+    check(_sdlg.result_hosts() == list(core.DEFAULT_HOSTS) and _sdlg.table.rowCount() == 8,
+          "恢复默认源池重置列表")
+
+    # 检测：模拟不同源站返回不同状态，验证并行检测与表格状态
+    _orig_check = core.check_source_host
+    _probe_seen = []
+
+    def _fake_check(host, musicno=core.SOURCE_PROBE_MUSICNO, resolution="720"):
+        _probe_seen.append(host)
+        time.sleep(0.05)
+        if "w345.my" == host.replace("http://", ""):
+            return {"host": host, "ok": True, "status": "ok", "label": "✓ 可用",
+                    "latency": 0.42, "detail": "取址成功，文件来自 cdn.example", "url_host": "cdn.example"}
+        if "e.ac19.cn" in host:
+            return {"host": host, "ok": False, "status": "risk", "label": "受限 403",
+                    "latency": 0.1, "detail": "do.php 返回 403，源站限制了当前网络访问", "url_host": ""}
+        return {"host": host, "ok": False, "status": "timeout", "label": "超时",
+                "latency": 5.0, "detail": "获取 token 超时", "url_host": ""}
+
+    core.check_source_host = _fake_check
+    try:
+        _sdlg._start_probe()
+        check(len(_probe_seen) <= 8 and not _sdlg.b_probe.isEnabled(),
+              "批量检测在后台并行开始且按钮防重复点击")
+        _t0 = time.time()
+        while _sdlg._pending and time.time() - _t0 < 5:
+            spin(app, 0.05)
+        spin(app, 0.2)
+        check(not _sdlg._pending and len(_probe_seen) == 8,
+              f"8 个源站检测全部回收: {len(_probe_seen)}")
+        check(_sdlg.table.item(0, 3).text() == "✓ 可用" and _sdlg.table.item(0, 4).text() == "0.42s"
+              and "cdn.example" in _sdlg.table.item(0, 5).text(),
+              f"可用源站行显示状态/延迟/说明: {_sdlg.table.item(0,3).text()} {_sdlg.table.item(0,4).text()}")
+        check(_sdlg.table.item(1, 3).text() == "受限 403" and _sdlg.table.item(2, 3).text() == "超时",
+              f"受限/超时源站分别显示: {_sdlg.table.item(1,3).text()} / {_sdlg.table.item(2,3).text()}")
+        check("1 个可用 · 7 个暂不可用" in _sdlg.lbl_summary.text(),
+              f"检测汇总显示可用/不可用数量: {_sdlg.lbl_summary.text()}")
+        # 全挂时的提示
+        core.check_source_host = lambda host, musicno=core.SOURCE_PROBE_MUSICNO, resolution="720": {
+            "host": host, "ok": False, "status": "risk", "label": "受限 403",
+            "latency": 0.1, "detail": "403", "url_host": ""}
+        _sdlg._start_probe()
+        _t0 = time.time()
+        while _sdlg._pending and time.time() - _t0 < 5:
+            spin(app, 0.05)
+        spin(app, 0.2)
+        check("都暂时不可用" in _sdlg.lbl_summary.text(),
+              f"全部不可用时给出风控/补充源站提示: {_sdlg.lbl_summary.text()}")
+        # 关闭弹窗时停止轮询并丢弃残留结果
+        _sdlg._start_probe()
+        _sdlg.reject()
+        check(not _sdlg._probe_timer.isActive() and not _sdlg._pending,
+              "关闭弹窗会停止检测定时器并清空待收结果")
+    finally:
+        core.check_source_host = _orig_check
+
+    # check_source_host 状态分类（模拟底层响应）
+    _o_tok = core.SongUrlResolver._fetch_token
+    _o_url = core.SongUrlResolver._fetch_song_url
+    _o_file = core._probe_song_file
+    try:
+        def _t_set(tok, st):
+            def _f(self, host):
+                self.last_token_status = st
+                return tok
+            return _f
+
+        def _u_set(url, st):
+            def _f(self, host, token, musicno, resolution):
+                self.last_url_status = st
+                return url
+            return _f
+
+        core.SongUrlResolver._fetch_token = _t_set(None, "risk")
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "risk" and "403" in _r["detail"], f"检测分类：token 403 → 受限: {_r}")
+        core.SongUrlResolver._fetch_token = _t_set("tok", "ok")
+        core.SongUrlResolver._fetch_song_url = _u_set(None, "diagnostic")
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "diagnostic" and "诊断" in _r["detail"], f"检测分类：诊断对象: {_r['status']}")
+        core.SongUrlResolver._fetch_song_url = _u_set("http://wb66.cn/x/10188555.ts", "ok")
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "ad" and "拦截" in _r["detail"], f"检测分类：公告/替换流: {_r['status']}")
+        core.SongUrlResolver._fetch_song_url = _u_set("http://cdn.example/7300616.ts", "ok")
+        core._probe_song_file = lambda url: 404
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "file_dead" and "404" in _r["detail"], f"检测分类：取址成功文件 404: {_r['status']}")
+        core._probe_song_file = lambda url: 200
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "ok" and _r["ok"] and _r["url_host"] == "cdn.example"
+              and _r["latency"] >= 0,
+              f"检测分类：真歌可用: {_r['status']} {_r['detail']}")
+        core.SongUrlResolver._fetch_token = lambda self, host: (_ for _ in ()).throw(TimeoutError("timed out"))
+        _r = core.check_source_host("http://a.example")
+        check(_r["status"] == "timeout", f"检测分类：超时: {_r['status']}")
+        # 源站检测不修改实例/默认源池
+        check(core.DEFAULT_HOSTS == list(core.DEFAULT_HOSTS) and len(core.DEFAULT_HOSTS) == 8,
+              "检测不影响默认源池")
+    finally:
+        core.SongUrlResolver._fetch_token = _o_tok
+        core.SongUrlResolver._fetch_song_url = _o_url
+        core._probe_song_file = _o_file
+
+    # 保存并应用 / 取消 / 恢复默认
+    class _FakeSourceDlg:
+        _next_hosts = []
+        _next_code = None
+
+        def __init__(self, hosts, parent=None):
+            self.hosts = list(hosts)
+            self.parent = parent
+
+        def exec(self):
+            return self._next_code
+
+        def result_hosts(self):
+            return list(self._next_hosts)
+
+    _orig_sd = win.SourceDialog
+    win.SourceDialog = _FakeSourceDlg
+    try:
+        _FakeSourceDlg._next_code = win.QDialog.Accepted
+        _FakeSourceDlg._next_hosts = ["http://custom1.example/", "http://w345.my"]
+        window._open_sources_dialog()
+        check(cfg.get("source_hosts") == ["http://custom1.example", "http://w345.my"]
+              and controller.resolver.hosts == ["http://custom1.example", "http://w345.my"],
+              f"保存自定义源池写入配置并立即生效: {cfg.get('source_hosts')}")
+        check("自定义源池：2 个" in window.sources_label.text(),
+              f"设置页摘要显示自定义源池数量: {window.sources_label.text()}")
+        _disk_cfg = json.load(open(os.path.join(fake_data, "config.json"), encoding="utf-8"))
+        check(_disk_cfg.get("source_hosts") == ["http://custom1.example", "http://w345.my"],
+              "自定义源池已落盘 config.json")
+        _ctl_src = win.Controller(dict(cfg))
+        check(_ctl_src.resolver.hosts == ["http://custom1.example", "http://w345.my"],
+              f"重启后控制器沿用自定义源池: {_ctl_src.resolver.hosts}")
+        # 取消：不改配置
+        _FakeSourceDlg._next_code = win.QDialog.Rejected
+        _FakeSourceDlg._next_hosts = []
+        window._open_sources_dialog()
+        check(cfg.get("source_hosts") == ["http://custom1.example", "http://w345.my"],
+              "取消源站点弹窗不会改动配置")
+        # 恢复默认：清掉自定义键
+        _FakeSourceDlg._next_code = win.QDialog.Accepted
+        _FakeSourceDlg._next_hosts = list(core.DEFAULT_HOSTS)
+        window._open_sources_dialog()
+        check("source_hosts" not in cfg and controller.resolver.hosts == list(core.DEFAULT_HOSTS),
+              f"恢复默认源池后移除自定义配置: resolver={len(controller.resolver.hosts)}")
+        check("默认源池：8 个" in window.sources_label.text(),
+              f"设置页摘要恢复默认: {window.sources_label.text()}")
+    finally:
+        win.SourceDialog = _orig_sd
 
     # 关窗清理
     window.close()

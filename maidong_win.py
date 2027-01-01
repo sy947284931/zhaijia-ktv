@@ -9,6 +9,7 @@
 """
 import json
 import os
+import queue
 import re
 import shutil
 import sys
@@ -130,14 +131,18 @@ def load_config():
         "local_dir": "",
         # v1.5.7：启动时自动检查软件更新（GitHub Releases，仅 Windows 版）
         "auto_update_check": True,
+        # v1.5.8：扫码点歌（局域网 HTTP 服务，默认开；设置里可关）
+        "remote_enabled": True,
+        # r13：自定义歌曲源池（空 = 使用默认源池；设置「查看源站点」里可增删/排序）
+        "source_hosts": [],
     }
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg.update(json.load(f))
     except (OSError, ValueError):
         pass
-    # v1.1 起去掉手机遥控：清掉旧配置键
-    for k in ("remote_port", "remote_enabled", "mic_volume"):
+    # v1.1 起去掉旧手机遥控的端口/麦克风配置键；remote_enabled 是 v1.5.8 扫码点歌开关，保留
+    for k in ("remote_port", "mic_volume"):
         cfg.pop(k, None)
     return cfg
 
@@ -296,6 +301,10 @@ HISTORY_MAX = 200
 IDLE_AUTOPLAY_SECONDS = 60
 
 
+class _PlaylistCacheStopped(Exception):
+    """用户点了「停止缓存」：中断当前这首歌的下载。"""
+
+
 class Controller(QObject):
     queue_changed = Signal()
     state_changed = Signal()
@@ -314,6 +323,10 @@ class Controller(QObject):
     update_progress = Signal(int)          # v1.5.7：更新下载进度 pct
     update_downloaded = Signal(str, dict)  # v1.5.7：新版已下载 (path, info)
     update_failed = Signal(str)            # v1.5.7：更新下载失败大白话
+    playlist_cache_progress = Signal(dict) # 歌单批量缓存进度快照
+    playlist_cache_done = Signal(dict)     # 歌单批量缓存结束（成功/跳过/失败汇总）
+    song_cached = Signal(dict)             # 单首歌刚下载进缓存（含歌单批量缓存逐首完成）
+    remote_action = Signal(str, object)    # 手机点歌页发来的操作（需在 GUI 线程执行）
 
     def __init__(self, cfg):
         super().__init__()
@@ -321,7 +334,7 @@ class Controller(QObject):
         self.db = core.MuseDb(os.path.join(DATA_DIR, "muse.db"))
         self.local_lib = core.LocalLibrary(DATA_DIR, logger=log)
         self.catalog = core.CatalogSync(DATA_DIR, logger=log)
-        self.resolver = core.SongUrlResolver(logger=log)
+        self.resolver = core.SongUrlResolver(logger=log, hosts=(cfg.get("source_hosts") or None))
         self._lock = threading.Lock()
         self.queue = []            # 待播队列（不含当前）
         self.current = None        # 当前歌曲 dict
@@ -335,6 +348,12 @@ class Controller(QObject):
         self.played_history = self._load_history()  # v1.5.5：已点历史（持久化）
         self._update_cancel = threading.Event()     # v1.5.7：更新下载取消开关
         self._update_downloading = False
+        # 歌单导入页「缓存歌单」批量下载状态
+        self._pl_cache_stop = threading.Event()
+        self._pl_cache_active = False
+        # 手机点歌：点歌人（song_id -> 用户名）与当前歌的点歌人
+        self.order_owner = {}
+        self.current_owner = None
 
     # ── 已点历史（v1.5.5：闲置自动随机播放的来源） ──
     def _load_history(self):
@@ -463,6 +482,8 @@ class Controller(QObject):
         with self._lock:
             self.queue = queue
             self.current = current
+            self.current_owner = None
+            self.order_owner = {}
             self.position = position
             self._bump()
         self._cache_songs(queue)
@@ -533,8 +554,9 @@ class Controller(QObject):
                         "请确认硬盘已接上，或在设置里重新扫描本地曲库")
         return None
 
-    def add_to_queue(self, song):
-        """返回 (ok, message)。重复点歌拒绝（与安卓版一致）。"""
+    def add_to_queue(self, song, owner=None):
+        """返回 (ok, message)。重复点歌拒绝（与安卓版一致）。
+        owner：手机点歌人的名字（可空），仅用于在已点列表里标注是谁点的。"""
         missing = self._local_missing_msg(song)
         if missing:
             return False, missing
@@ -544,6 +566,8 @@ class Controller(QObject):
             if any(s["id"] == song["id"] for s in self.queue):
                 return False, "歌曲已在已点列表中"
             self.queue.append(song)
+            if owner:
+                self.order_owner[song["id"]] = str(owner)
             self._bump()
             need_start = self.current is None
         self.queue_changed.emit()
@@ -558,12 +582,14 @@ class Controller(QObject):
         with self._lock:
             if not self.queue:
                 self.current = None
+                self.current_owner = None
                 self.position = 0.0
                 self._bump()
                 self.state_changed.emit()
                 return
             nxt = self.queue.pop(0)
             self.current = nxt
+            self.current_owner = self.order_owner.pop(nxt["id"], None)
             self.position = 0.0
             self._bump()
         self.queue_changed.emit()
@@ -571,14 +597,16 @@ class Controller(QObject):
         self.state_changed.emit()
         self.ensure_and_play(nxt)
 
-    def play_immediately(self, song):
+    def play_immediately(self, song, owner=None):
         missing = self._local_missing_msg(song)
         if missing:
             self.status_msg.emit(missing)
             return False
         with self._lock:
             self.queue = [s for s in self.queue if s["id"] != song["id"]]
+            prev_owner = self.order_owner.pop(song["id"], None)
             self.current = song
+            self.current_owner = owner or prev_owner
             self.position = 0.0
             self._bump()
         self.queue_changed.emit()
@@ -597,9 +625,43 @@ class Controller(QObject):
         self.queue_changed.emit()
         self.save_state(force=True)
 
+    def move_in_queue(self, song_id, offset=None, to_index=None):
+        """已点列表里调整某首歌的先后顺序（offset 负=上移/正=下移，或直接 to_index）。
+        返回 (moved, message)；只在待播队列里调整，不影响正在播放的歌。"""
+        with self._lock:
+            ids = [s["id"] for s in self.queue]
+            if song_id not in ids:
+                return False, "这首歌不在已点列表里"
+            i = ids.index(song_id)
+            if to_index is not None:
+                j = max(0, min(len(self.queue) - 1, int(to_index)))
+            else:
+                j = max(0, min(len(self.queue) - 1, i + int(offset or 0)))
+            if j == i:
+                if i == 0:
+                    return False, "已经排在第一位了"
+                if i == len(self.queue) - 1:
+                    return False, "已经排在最后一位了"
+                return False, "顺序没有变化"
+            moved = self.queue.pop(i)
+            self.queue.insert(j, moved)
+            self._bump()
+            msg = "已上移" if j < i else "已下移"
+        self.queue_changed.emit()
+        self.save_state(force=True)
+        return True, msg
+
+    def owner_of(self, song_id):
+        """某首歌的点歌人（当前播放歌或已点列表里的歌；没有返回空串）。"""
+        with self._lock:
+            if self.current and self.current.get("id") == song_id:
+                return self.current_owner or ""
+            return self.order_owner.get(song_id, "") or ""
+
     def remove_from_queue(self, song_id):
         with self._lock:
             self.queue = [s for s in self.queue if s["id"] != song_id]
+            self.order_owner.pop(song_id, None)
             self._bump()
         self.queue_changed.emit()
         self.save_state(force=True)
@@ -607,6 +669,7 @@ class Controller(QObject):
     def clear_queue(self):
         with self._lock:
             self.queue = []
+            self.order_owner.clear()
             self._bump()
         self.queue_changed.emit()
         self.save_state(force=True)
@@ -678,10 +741,18 @@ class Controller(QObject):
             def prog(done, total):
                 self.download_progress.emit(sid, int(done * 100 / total) if total else 0)
 
-            # v1.5.6：下载超时/源站发公告等失败自动换源站重试（最多 3 次），
-            # 提示一律大白话，技术细节只进日志，不再弹 HTTPConnectionPool 原文。
+            # v1.5.6：下载超时/源站发公告等失败自动换源站重试，提示一律
+            # 大白话，技术细节只进日志，不再弹 HTTPConnectionPool 原文。
+            # v1.5.8：尝试次数按源池大小给（至少轮完整个源池一遍）；
+            # 取址成功但文件 404/公告/403（源已死）时该源沉底、立即换源，
+            # 且不消耗尝试次数——死源不吃活源的机会。总轮次另设上限防死循环。
             last_exc = None
-            for attempt in range(1, 4):
+            max_attempts = max(3, len(self.resolver.hosts))
+            max_rounds = max_attempts + len(self.resolver.hosts) + 2
+            attempt = 0
+            rounds = 0
+            while attempt < max_attempts and rounds < max_rounds:
+                rounds += 1
                 try:
                     url = self.resolver.resolve(song.get("musicno", ""), self.cfg.get("resolution", "720"))
                     core.download_song(url, dest, on_progress=prog, logger=log)
@@ -689,11 +760,17 @@ class Controller(QObject):
                     break
                 except Exception as e:
                     last_exc = e
-                    log(f"[download] attempt {attempt}/3 failed song={song.get('title')} "
-                        f"{type(e).__name__}: {e}")
+                    dead = core.is_source_dead_error(e)
+                    if not dead:
+                        # 整池取址失败（ResolveError）已轮完所有源，
+                        # 重试收益低、耗时长，计 3 次尝试，至多整池重试两轮
+                        attempt += 3 if isinstance(e, core.ResolveError) else 1
+                    log(f"[download] round {rounds} attempt {attempt}/{max_attempts} "
+                        f"{'source-dead, free retry' if dead else 'failed'} "
+                        f"song={song.get('title')} {type(e).__name__}: {e}")
                     # 把刚失败的源沉底，下一次取址优先试别的源
                     self.resolver.demote(self.resolver.last_host)
-                    if attempt < 3:
+                    if attempt < max_attempts and rounds < max_rounds:
                         self.status_msg.emit(
                             f"这首歌下载超时，已自动换个源站重试：《{song.get('title', '')}》")
             if last_exc is not None:
@@ -715,6 +792,163 @@ class Controller(QObject):
                 if still_current:
                     self.play_now.emit({**song, "localPath": dest})
                     self._predownload_next()
+        finally:
+            self._downloading.discard(sid)
+
+    # ── 歌单批量缓存（歌单导入页「缓存歌单」） ──
+    def is_playlist_caching(self):
+        return bool(self._pl_cache_active)
+
+    def cancel_playlist_cache(self):
+        """请求停止歌单批量缓存（当前这首歌下载中断，已下完的保留）。"""
+        self._pl_cache_stop.set()
+
+    def cache_playlist_songs(self, songs, playlist_id=None):
+        """后台把歌单里可点播的歌批量下载到本地缓存；已缓存的自动跳过。
+
+        返回 True 已启动；已有批量任务在跑时返回 False。
+        """
+        if self._pl_cache_active:
+            return False
+        songs = [s for s in (songs or []) if s]
+        if not songs:
+            return False
+        self._pl_cache_stop.clear()
+        self._pl_cache_active = True
+        threading.Thread(target=self._playlist_cache_worker,
+                         args=(songs, playlist_id), daemon=True).start()
+        return True
+
+    def _playlist_cache_worker(self, songs, playlist_id):
+        total = len(songs)
+        ok = skipped = 0
+        failed = []
+        stopped = False
+        state = {
+            "state": "running", "pid": playlist_id, "total": total, "done": 0,
+            "ok": 0, "skipped": 0, "failed": 0, "failed_titles": [],
+            "current": "", "pct": 0, "current_pct": 0,
+        }
+        try:
+            for i, song in enumerate(songs):
+                if self._pl_cache_stop.is_set():
+                    stopped = True
+                    break
+                title = song.get("title", "")
+                state.update(done=i, current=title, current_pct=0,
+                             pct=int(i * 100 / total) if total else 0)
+                self.playlist_cache_progress.emit(dict(state))
+
+                def on_pct(p, _i=i, _title=title, _state=state):
+                    if self._pl_cache_stop.is_set():
+                        raise _PlaylistCacheStopped()
+                    _state.update(current=_title, current_pct=int(p or 0),
+                                  pct=int(((_i + (p or 0) / 100.0) * 100) / total) if total else 0)
+                    self.playlist_cache_progress.emit(dict(_state))
+
+                res = self._cache_one_for_playlist(song, self._pl_cache_stop, on_pct)
+                if res == "stopped":
+                    stopped = True
+                    break
+                if res == "ok":
+                    ok += 1
+                elif res in ("cached", "busy"):
+                    skipped += 1
+                else:
+                    failed.append(title)
+                state.update(
+                    done=i + 1, ok=ok, skipped=skipped, failed=len(failed),
+                    failed_titles=list(failed), current=title, current_pct=100,
+                    pct=int((i + 1) * 100 / total) if total else 100)
+                self.playlist_cache_progress.emit(dict(state))
+        except Exception as e:  # 兜底：后台线程不能静默崩掉，照常收尾
+            log(f"[pl-cache] worker crashed {type(e).__name__}: {e}")
+            stopped = True
+        finally:
+            self._pl_cache_active = False
+            state.update(state="stopped" if stopped else "done",
+                         ok=ok, skipped=skipped, failed=len(failed),
+                         failed_titles=list(failed),
+                         done=ok + skipped + len(failed))
+            self.playlist_cache_done.emit(dict(state))
+
+    def _cache_one_for_playlist(self, song, stop_event=None, on_pct=None):
+        """下载单首歌到缓存（已缓存返回 cached；带换源重试与中途停止）。"""
+        sid = song.get("id")
+        with self._lock:
+            if sid in self._downloading:
+                return "busy"
+            self._downloading.add(sid)
+        try:
+            if self.is_cached(song):
+                try:
+                    core.ensure_decrypted(self.cache_path(song), logger=log)
+                except Exception:
+                    pass
+                return "cached"
+            dest = self.cache_path(song)
+
+            def prog(done, total):
+                if stop_event is not None and stop_event.is_set():
+                    raise _PlaylistCacheStopped()
+                if on_pct:
+                    on_pct(int(done * 100 / total) if total else 0)
+
+            last_exc = None
+            max_attempts = max(3, len(self.resolver.hosts))
+            max_rounds = max_attempts + len(self.resolver.hosts) + 2
+            attempt = 0
+            rounds = 0
+            while attempt < max_attempts and rounds < max_rounds:
+                if stop_event is not None and stop_event.is_set():
+                    return "stopped"
+                # r12：重试期间如果文件已经落盘（例如播放下载刚把同一首写完），
+                # 直接按成功结束，不再继续重试 / 误报失败
+                if rounds > 0 and self.is_cached(song):
+                    last_exc = None
+                    break
+                rounds += 1
+                try:
+                    url = self.resolver.resolve(song.get("musicno", ""),
+                                                self.cfg.get("resolution", "720"))
+                    core.download_song(url, dest, on_progress=prog, logger=log)
+                    last_exc = None
+                    break
+                except _PlaylistCacheStopped:
+                    try:
+                        if os.path.exists(dest + ".part"):
+                            os.remove(dest + ".part")
+                    except OSError:
+                        pass
+                    return "stopped"
+                except Exception as e:
+                    last_exc = e
+                    dead = core.is_source_dead_error(e)
+                    if not dead:
+                        attempt += 3 if isinstance(e, core.ResolveError) else 1
+                    log(f"[pl-cache] round {rounds} attempt {attempt}/{max_attempts} "
+                        f"{'source-dead, free retry' if dead else 'failed'} "
+                        f"song={song.get('title')} {type(e).__name__}: {e}")
+                    self.resolver.demote(self.resolver.last_host)
+            if last_exc is not None:
+                # r12：避免「明明已经下载好却提示失败」——最后一轮报错后
+                # 先核对磁盘：文件已完整落盘（例如下载完成后的收尾步骤出错、
+                # 或别的下载线程刚把这首歌写完）就按成功处理，不再计失败。
+                if self.is_cached(song):
+                    try:
+                        core.ensure_decrypted(dest, logger=log)
+                    except Exception:
+                        pass
+                    log(f"[pl-cache] file already on disk, treat as ok "
+                        f"song={song.get('title')} file={os.path.basename(dest)} "
+                        f"last_err={type(last_exc).__name__}")
+                    self.song_cached.emit(dict(song))
+                    return "ok"
+                return "failed"
+            # 逐首通知 GUI：歌单批量缓存的歌一落盘就同步进「我的缓存」和歌单状态列
+            self.song_cached.emit(dict(song))
+            log(f"[pl-cache] cached song={song.get('title')} file={os.path.basename(dest)}")
+            return "ok"
         finally:
             self._downloading.discard(sid)
 
@@ -1359,6 +1593,15 @@ def fmt_time(sec):
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
+def kw_match(kw, *fields):
+    """列表搜索匹配：忽略大小写，空格分隔的多个词需全部命中。"""
+    tokens = (kw or "").strip().lower().split()
+    if not tokens:
+        return True
+    text = " ".join(str(f or "") for f in fields).lower()
+    return all(t in text for t in tokens)
+
+
 class SongTable(QTableWidget):
     def __init__(self, on_order, on_play):
         super().__init__(0, 3)
@@ -1423,6 +1666,500 @@ class DetachedVideoWindow(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+
+# ─────────────────────── 扫码点歌（同步上游 v1.5.8） ───────────────────────
+# 局域网 HTTP 服务：手机扫码打开点歌页，搜歌/点歌进已点队列/看已点列表/删除已点。
+# 只绑局域网地址（不绑 0.0.0.0、不做公网映射），端口被占自动顺延，
+# 二维码内容就是实际地址。设置里可关（remote_enabled，默认开）。
+
+REMOTE_BASE_PORT = 8899
+
+
+def lan_ip():
+    """本机局域网 IPv4（私网段，排除回环/链路本地/Tailscale CGNAT 段）。"""
+    import socket
+
+    cands = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in cands:
+                cands.append(ip)
+    except OSError:
+        pass
+    if not cands:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                cands.append(s.getsockname()[0])
+            finally:
+                s.close()
+        except OSError:
+            pass
+
+    def is_lan(ip):
+        p = ip.split(".")
+        if len(p) != 4:
+            return False
+        try:
+            a, b = int(p[0]), int(p[1])
+        except ValueError:
+            return False
+        return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+    for ip in cands:
+        if is_lan(ip):
+            return ip
+    return None
+
+
+_REMOTE_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161c">
+<title>宅家KTV by沈七 · 手机点歌</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#14161c;color:#eef0f6;margin:0;padding:12px 14px 84px}
+h1{font-size:20px;color:#ffd94d;margin:2px 0 2px}
+.sub{color:#9aa1b8;font-size:12px;margin-bottom:10px}
+.me{display:flex;align-items:center;gap:6px;font-size:13px;color:#9aa1b8;margin-bottom:10px;flex-wrap:wrap}
+.me b{color:#ffd94d;font-size:15px}
+button{font-size:15px;padding:10px 14px;border-radius:10px;border:none;background:#e6b800;color:#14161c;font-weight:bold}
+button:active{opacity:.8}
+button.ghost{background:#252a3f;color:#eef0f6;font-weight:normal}
+button.sm{padding:7px 10px;font-size:13px}
+button.on{background:#e6b800;color:#14161c;font-weight:bold}
+button.link{background:none;color:#7fb3ff;padding:4px 6px;font-size:13px;font-weight:normal}
+button:disabled{opacity:.45}
+input{flex:1;min-width:0;font-size:16px;padding:11px;border-radius:10px;border:1px solid #3d4364;background:#1b1e2b;color:#fff;outline:none}
+input:focus{border-color:#e6b800}
+.row{display:flex;gap:8px}
+.nowbar{position:sticky;top:0;z-index:5;background:#181b26;border:1px solid #2a2e3b;border-radius:12px;padding:10px 12px;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.nowbar .info{flex:1;min-width:0}
+.nowbar .nt{font-size:15px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nowbar .ns{font-size:12px;color:#9aa1b8;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tabs{display:flex;gap:8px;margin:12px 0 10px}
+.tabs button{flex:1}
+.song{display:flex;align-items:center;gap:8px;background:#1b1e2b;border-radius:12px;padding:11px 12px;margin-bottom:10px}
+.song .num{width:20px;text-align:center;color:#6f7790;font-size:13px;flex:none}
+.song .t{flex:1;min-width:0;font-size:16px;word-break:break-all}
+.song .s{color:#9aa1b8;font-size:13px;margin-top:2px}
+.song .ops{display:flex;gap:5px;flex:none}
+.now{color:#ffd94d;font-size:12px;font-weight:bold}
+.nowcard{border:1px solid #4a3d1c;background:linear-gradient(135deg,#2a2312 0%,#1b1e2b 100%)}
+#msg{position:fixed;left:14px;right:14px;bottom:16px;background:#e6b800;color:#14161c;
+font-size:16px;font-weight:bold;text-align:center;padding:14px;border-radius:12px;display:none;box-shadow:0 6px 20px rgba(0,0,0,.45);z-index:20}
+.empty{color:#9aa1b8;text-align:center;padding:34px 0;font-size:15px}
+.hint{color:#6f7790;font-size:12px;text-align:center;margin-top:16px}
+.hidden{display:none!important}
+</style></head><body>
+<h1>🎤 宅家KTV 手机点歌</h1>
+<div class="sub">by 沈七 · 手机和电脑连同一个 WiFi 即可点歌、切歌、调顺序</div>
+<div class="me">点歌人：<b id="meName"></b><button class="link" onclick="editName()">改名</button></div>
+<div class="row hidden" id="nameRow" style="margin-bottom:10px">
+<input id="nameInput" maxlength="12" placeholder="输入名字，留空则由系统随机分配" autocomplete="off">
+<button class="sm" onclick="saveName()">确定</button></div>
+<div class="nowbar">
+ <div class="info"><div class="nt" id="nowTitle">正在连接电脑…</div><div class="ns" id="nowSub"></div></div>
+ <button class="sm on" id="vocalBtn" onclick="toggleVocal()">原唱：开</button>
+ <button class="sm ghost" id="skipBtn" onclick="skip()">切歌</button>
+</div>
+<div class="row"><input id="q" placeholder="输入歌名或歌手" enterkeyhint="search" autocomplete="off">
+<button onclick="search()">搜索</button></div>
+<div class="tabs"><button id="tab-hot" class="on" onclick="hot()">热门歌曲</button>
+<button id="tab-queue" class="ghost" onclick="queue()">已点列表</button></div>
+<div id="list"></div><div id="msg"></div>
+<div class="hint">点「点歌」后会排进电脑上的已点列表；已点列表里可以用 ↑ ↓ 调整先后顺序</div>
+<script>
+var list=document.getElementById('list'),msg=document.getElementById('msg');
+var tabHot=document.getElementById('tab-hot'),tabQueue=document.getElementById('tab-queue');
+var S={tab:'hot',now:null};
+function toast(t){msg.textContent=t;msg.style.display='block';
+clearTimeout(window._toastT);window._toastT=setTimeout(function(){msg.style.display='none'},2200)}
+function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){
+return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function randName(){return '歌友'+(1000+Math.floor(Math.random()*9000))}
+function getUser(){var n=localStorage.getItem('ktv_user');if(!n){n=randName();try{localStorage.setItem('ktv_user',n)}catch(e){}}return n}
+function renderMe(){document.getElementById('meName').textContent=getUser()}
+function editName(){var r=document.getElementById('nameRow');r.classList.toggle('hidden');
+ if(!r.classList.contains('hidden')){var i=document.getElementById('nameInput');i.value=localStorage.getItem('ktv_user')||'';i.focus()}}
+function saveName(){var i=document.getElementById('nameInput');var v=i.value.replace(/\s+/g,' ').trim().slice(0,12);
+ if(!v){v=randName();toast('未填写名字，已随机分配：'+v)}
+ try{localStorage.setItem('ktv_user',v)}catch(e){}
+ document.getElementById('nameRow').classList.add('hidden');renderMe()}
+function setTab(which){var h=which==='hot';S.tab=h?'hot':'queue';
+ tabHot.className=h?'on':'ghost';tabQueue.className=h?'ghost':'on'}
+function get(u,cb){fetch(u,{cache:'no-store'}).then(function(r){return r.json()}).then(cb)
+ .catch(function(){toast('连接电脑失败，请确认手机和电脑在同一 WiFi')})}
+function post(u,body,cb){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify(body)}).then(function(r){return r.json()}).then(cb)
+ .catch(function(){toast('连接电脑失败，请重试')})}
+function renderNow(d){
+ if(d)S.now=d;
+ if(!S.now)return;
+ var t=document.getElementById('nowTitle'),sub=document.getElementById('nowSub');
+ var cur=S.now.current;
+ if(cur){t.textContent=cur.title;sub.textContent=(cur.singer||'')+(cur.by?' · 点歌人：'+cur.by:'')}
+ else{t.textContent='当前没有播放';var n=(S.now.queue||[]).length;sub.textContent=n?('已点 '+n+' 首待播'):'点一首歌开始 K 歌'}
+ var vb=document.getElementById('vocalBtn');var on=!!S.now.vocal_original;
+ vb.textContent=on?'原唱：开':'原唱：关';vb.className='sm '+(on?'on':'ghost');
+ document.getElementById('skipBtn').disabled=!cur;
+}
+function refreshNow(cb){get('/api/queue',function(d){renderNow(d);if(cb)cb()})}
+function renderQueueList(){
+ var d=S.now||{},cur=d.current,q=d.queue||[];
+ if(!cur&&!q.length){list.innerHTML='<div class="empty">已点列表是空的</div>';return}
+ var html='';
+ if(cur){html+='<div class="song nowcard"><div class="t"><span class="now">▶ 正在播放</span><br>'+esc(cur.title)+
+  '<div class="s">'+esc(cur.singer)+(cur.by?' · 点歌人：'+esc(cur.by):'')+'</div></div>'+
+  '<button class="ghost sm" data-skip="1">切歌</button></div>'}
+ html+=q.map(function(s,i){
+  var up=i>0?'<button class="ghost sm" title="上移" data-move="'+esc(s.id)+'" data-dir="-1">↑</button>':'';
+  var dn=i<q.length-1?'<button class="ghost sm" title="下移" data-move="'+esc(s.id)+'" data-dir="1">↓</button>':'';
+  return '<div class="song"><div class="num">'+(i+1)+'</div><div class="t">'+esc(s.title)+
+   '<div class="s">'+esc(s.singer)+(s.by?' · 点歌人：'+esc(s.by):'')+'</div></div>'+
+   '<div class="ops">'+up+dn+'<button class="ghost sm" data-remove="'+esc(s.id)+'">删除</button></div></div>'}).join('');
+ list.innerHTML=html;
+}
+function renderSongs(songs){setTab('hot');
+ if(!songs.length){list.innerHTML='<div class="empty">没有找到歌曲</div>';return}
+ list.innerHTML=songs.map(function(s){
+  return '<div class="song"><div class="t">'+esc(s.title)+
+   '<div class="s">'+esc(s.singer)+'</div></div>'+
+   '<button data-order="'+esc(s.id)+'">点歌</button></div>'}).join('')}
+function search(){var q=document.getElementById('q').value.trim();
+ if(!q){toast('先输入歌名或歌手');return}
+ get('/api/search?q='+encodeURIComponent(q),function(d){renderSongs(d.songs||[])})}
+function hot(){get('/api/hot',function(d){renderSongs(d.songs||[])})}
+function queue(){get('/api/queue',function(d){renderNow(d);setTab('queue');renderQueueList()})}
+function order(id){post('/api/order',{id:id,user:getUser()},function(d){toast(d.message||'点歌成功');
+ refreshNow(function(){if(S.tab==='queue')renderQueueList()})})}
+function remove(id){post('/api/remove',{id:id},function(d){toast(d.message||'已删除');
+ refreshNow(function(){if(S.tab==='queue')renderQueueList()})})}
+function move(id,dir){post('/api/move',{id:id,dir:dir},function(d){if(d.message)toast(d.message);
+ refreshNow(function(){if(S.tab==='queue')renderQueueList()})})}
+function skip(){var cur=S.now&&S.now.current;
+ if(!cur){toast('当前没有在播放的歌曲');return}
+ post('/api/skip',{id:cur.id},function(d){toast(d.message||(d.ok?'已切歌':'没切成'));
+  refreshNow(function(){if(S.tab==='queue')renderQueueList()})})}
+function toggleVocal(){var target=!(S.now&&S.now.vocal_original);
+ post('/api/vocal',{original:target},function(d){if(d.ok&&S.now)S.now.vocal_original=d.vocal_original;
+  renderNow();toast(d.message||'已切换')})}
+list.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;
+ if(b.dataset.order!==undefined)order(b.dataset.order);
+ else if(b.dataset.remove!==undefined)remove(b.dataset.remove);
+ else if(b.dataset.move!==undefined)move(b.dataset.move,parseInt(b.dataset.dir,10));
+ else if(b.dataset.skip!==undefined)skip()});
+document.getElementById('q').addEventListener('keydown',function(e){
+ if(e.key==='Enter')search()});
+setInterval(function(){if(document.hidden)return;
+ refreshNow(function(){if(S.tab==='queue')renderQueueList()})},5000);
+renderMe();refreshNow();hot();
+</script></body></html>"""
+
+
+class RemoteServer:
+    """扫码点歌 HTTP 服务（线程内运行；点歌/切歌/原唱/调序走 Controller，界面实时刷新）。"""
+
+    def __init__(self, controller):
+        self.controller = controller
+        self.httpd = None
+        self.thread = None
+        self.ip = None
+        self.port = None
+
+    @property
+    def url(self):
+        if self.ip and self.port:
+            return f"http://{self.ip}:{self.port}/"
+        return None
+
+    def start(self):
+        """启动服务；成功返回 url，失败（无局域网/端口全占）返回 None。"""
+        if self.httpd is not None:
+            return self.url
+        ip = lan_ip()
+        if not ip:
+            log("[remote] no LAN ip found, scan-to-order unavailable")
+            return None
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _RemoteHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            # Windows 的 SO_REUSEADDR 允许两个进程绑同一个端口（冲突不报错，
+            # 手机请求会被旧进程接走），所以 Windows 下关掉复用：端口占用就顺延
+            allow_reuse_address = os.name != "nt"
+
+        controller = self.controller
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj, status=200):
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            @staticmethod
+            def _brief(song, owner=""):
+                return {
+                    "id": song.get("id", ""),
+                    "title": song.get("title", ""),
+                    "singer": song.get("singer", ""),
+                    "by": owner or "",
+                }
+
+            @staticmethod
+            def _clean_user(value):
+                # 去掉控制字符、压空白、限长；空 = 没填名字（由调用方随机分配）
+                text = "".join(ch for ch in str(value or "") if ch >= " ")
+                return " ".join(text.split())[:12]
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlparse
+
+                u = urlparse(self.path)
+                try:
+                    if u.path in ("/", "/index.html"):
+                        body = _REMOTE_PAGE.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif u.path == "/api/hot":
+                        songs = []
+                        if controller.db.open():
+                            songs = controller.db.hot_songs(0, 50)
+                        self._json({"songs": [self._brief(s) for s in songs]})
+                    elif u.path == "/api/search":
+                        q = (parse_qs(u.query).get("q") or [""])[0].strip()
+                        songs = []
+                        if q and controller.db.open():
+                            songs = controller.db.search_songs(q, 0, 50)
+                            if len(songs) < 10:
+                                seen = {s["id"] for s in songs}
+                                for s in controller.db.search_songs_by_singer(q, 0, 50):
+                                    if s["id"] not in seen:
+                                        songs.append(s)
+                        if q:
+                            try:
+                                songs = songs + controller.local_lib.search(q, 0, 20)
+                            except Exception:
+                                pass
+                        self._json({"songs": [self._brief(s) for s in songs[:60]]})
+                    elif u.path == "/api/queue":
+                        with controller._lock:
+                            cur = controller.current
+                            queue = list(controller.queue)
+                            owners = dict(controller.order_owner)
+                            cur_owner = controller.current_owner
+                        self._json({
+                            "current": self._brief(cur, cur_owner or "") if cur else None,
+                            "queue": [
+                                self._brief(s, owners.get(s.get("id"), "")) for s in queue
+                            ],
+                            "vocal_original": bool(
+                                controller.cfg.get("vocal_original", True)),
+                        })
+                    else:
+                        self._json({"error": "not found"}, 404)
+                except Exception as e:
+                    log(f"[remote] GET {u.path} failed {type(e).__name__}: {e}")
+                    try:
+                        self._json({"error": "server error"}, 500)
+                    except Exception:
+                        pass
+
+            def _read_json(self, optional=False):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0:
+                    if optional:
+                        return {}
+                    raise ValueError("bad length")
+                if n > 65536:
+                    raise ValueError("bad length")
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("bad body")
+                return data
+
+            def do_POST(self):
+                from urllib.parse import urlparse
+
+                u = urlparse(self.path)
+                routes = ("/api/order", "/api/remove", "/api/move", "/api/skip",
+                          "/api/vocal")
+                if u.path not in routes:
+                    self._json({"ok": False, "message": "接口不存在"}, 404)
+                    return
+                optional = u.path in ("/api/skip", "/api/vocal")
+                try:
+                    data = self._read_json(optional=optional)
+                    song_id = str(data.get("id") or "")
+                except Exception:
+                    self._json({"ok": False, "message": "请求格式不对"}, 400)
+                    return
+
+                if u.path == "/api/vocal":
+                    import random as _random
+
+                    if "original" in data:
+                        target = bool(data.get("original"))
+                    else:
+                        target = not bool(controller.cfg.get("vocal_original", True))
+                    # 先改共享配置，GET /api/queue 能立刻读到新状态；实际切音轨在 GUI 线程做
+                    controller.cfg["vocal_original"] = target
+                    try:
+                        controller.remote_action.emit("vocal", target)
+                    except Exception as e:
+                        log(f"[remote] vocal emit failed {type(e).__name__}: {e}")
+                    log(f"[remote] vocal original={target}")
+                    self._json({
+                        "ok": True,
+                        "vocal_original": target,
+                        "message": "已切换为原唱" if target else "已切换为伴唱",
+                    })
+                    return
+
+                if u.path == "/api/skip":
+                    with controller._lock:
+                        cur = controller.current
+                        cur_id = cur.get("id") if cur else ""
+                    if not cur:
+                        self._json({"ok": False, "message": "当前没有在播放的歌曲"})
+                        return
+                    if song_id and cur_id and song_id != cur_id:
+                        self._json({"ok": False, "message": "已经切到下一首了"})
+                        return
+                    try:
+                        controller.play_next()
+                    except Exception as e:
+                        log(f"[remote] skip failed {type(e).__name__}: {e}")
+                        self._json({"ok": False, "message": "切歌失败，请稍后再试"}, 500)
+                        return
+                    log(f"[remote] skip current={cur_id}")
+                    self._json({"ok": True, "message": "已切歌"})
+                    return
+
+                if u.path == "/api/move":
+                    if not song_id:
+                        self._json({"ok": False, "message": "缺少歌曲"}, 400)
+                        return
+                    try:
+                        if data.get("to") is not None:
+                            moved, message = controller.move_in_queue(
+                                song_id, to_index=int(data.get("to")))
+                        else:
+                            moved, message = controller.move_in_queue(
+                                song_id, offset=int(data.get("dir", data.get("offset", 0))))
+                    except Exception as e:
+                        log(f"[remote] move failed {type(e).__name__}: {e}")
+                        self._json({"ok": False, "message": "调整顺序失败"}, 500)
+                        return
+                    if message == "这首歌不在已点列表里":
+                        self._json({"ok": False, "moved": False, "message": message}, 404)
+                        return
+                    self._json({"ok": True, "moved": moved, "message": message})
+                    return
+
+                if u.path == "/api/remove":
+                    try:
+                        controller.remove_from_queue(song_id)
+                    except Exception as e:
+                        log(f"[remote] remove failed {type(e).__name__}: {e}")
+                    self._json({"ok": True, "message": "已从已点列表删除"})
+                    return
+
+                # /api/order
+                import random as _random
+
+                owner = self._clean_user(data.get("user"))
+                if not owner:
+                    # 没填名字：系统随机分配一个点歌人（歌友 + 4 位数字）
+                    owner = f"歌友{_random.randint(1000, 9999)}"
+                song = None
+                try:
+                    if song_id.startswith("local:"):
+                        song = controller.local_lib.song_by_id(song_id)
+                    elif controller.db.open():
+                        song = controller.db.song_by_id(song_id)
+                except Exception as e:
+                    log(f"[remote] lookup failed {type(e).__name__}: {e}")
+                if not song:
+                    self._json({"ok": False, "message": "没有找到这首歌"}, 404)
+                    return
+                ok, message = controller.add_to_queue(song, owner=owner)
+                if ok:
+                    controller.status_msg.emit(
+                        f"手机点歌：《{song.get('title', '')}》（{owner}）")
+                    log(f"[remote] ordered title={song.get('title')} user={owner}")
+                    message = f"点歌成功（{owner}）"
+                self._json({"ok": ok, "message": message, "by": owner})
+
+        last_err = None
+        for port in range(REMOTE_BASE_PORT, REMOTE_BASE_PORT + 11):
+            try:
+                self.httpd = _RemoteHTTPServer((ip, port), Handler)
+                self.ip, self.port = ip, port
+                break
+            except OSError as e:
+                last_err = e
+                self.httpd = None
+        if self.httpd is None:
+            log(f"[remote] bind failed ip={ip} {type(last_err).__name__}: {last_err}")
+            return None
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.5},
+            daemon=True)
+        self.thread.start()
+        log(f"[remote] scan-to-order serving at {self.url}")
+        return self.url
+
+    def stop(self):
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+            self.httpd = None
+            self.ip = self.port = None
+            log("[remote] stopped")
+
+
+def qr_pixmap(text, size=320):
+    """生成二维码 QPixmap（qrcode 纯 Python 库，只取矩阵自己画，不依赖 PIL）。"""
+    import qrcode
+    from PySide6.QtGui import QImage, QPainter
+
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    n = len(matrix)
+    img = QImage(size, size, QImage.Format_RGB32)
+    img.fill(QColor("#ffffff"))
+    cell = size / n
+    painter = QPainter(img)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#000000"))
+    for y, row in enumerate(matrix):
+        for x, dark in enumerate(row):
+            if dark:
+                painter.drawRect(int(x * cell), int(y * cell),
+                                 int(cell) + 1, int(cell) + 1)
+    painter.end()
+    return QPixmap.fromImage(img)
 
 
 class FullscreenInfoOverlay(QWidget):
@@ -1519,6 +2256,266 @@ class FullscreenInfoOverlay(QWidget):
         x = g.x() + (g.width() - self.width()) // 2
         y = g.y() + 26
         self.move(x, y)
+
+
+class SourceDialog(QDialog):
+    """歌曲源站点查看 / 检测 / 编辑弹窗（r13）。
+
+    列出当前源池（默认 8 源 + 自定义源），可一键并行检测每个源站
+    （i.php → do.php → 校验 → 文件状态码），支持增删、调优先级、
+    恢复默认；点「保存并应用」后写回配置并立即生效。
+    """
+
+    COLS = ["优先级", "源站地址", "来源", "检测状态", "延迟", "说明"]
+
+    def __init__(self, hosts, probe_musicno=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("歌曲源站点")
+        self.resize(900, 540)
+        pool = []
+        for h in hosts or []:
+            n = core.normalize_source_host(h)
+            if n and n not in pool:
+                pool.append(n)
+        self._hosts = pool or list(core.DEFAULT_HOSTS)
+        self._probe_musicno = probe_musicno or core.SOURCE_PROBE_MUSICNO
+        self._results = {}
+        self._pending = set()
+        self._queue = queue.Queue()
+        self._probe_gen = 0
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setInterval(150)
+        self._probe_timer.timeout.connect(self._drain_probe)
+
+        box = QVBoxLayout(self)
+        tip = QLabel(
+            "在线播放 / 下载时会按「优先级」从上到下轮流尝试源站：成功的源自动置顶，"
+            "失败的自动沉底；点「检测全部」可实测每个源站现在是否能取到歌。"
+            "检测使用探针歌曲《后来(HD)》——刘若英，不会写入缓存。")
+        tip.setWordWrap(True)
+        box.addWidget(tip)
+
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        from PySide6.QtWidgets import QHeaderView
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        for _c in (2, 3, 4):
+            hh.setSectionResizeMode(_c, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        box.addWidget(self.table, 1)
+
+        self.lbl_summary = QLabel("点「检测全部」开始检测（并行进行，约 5～20 秒）")
+        box.addWidget(self.lbl_summary)
+
+        row = QHBoxLayout()
+        self.b_probe = QPushButton("检测全部")
+        self.b_probe.clicked.connect(self._start_probe)
+        self.b_add = QPushButton("添加源站…")
+        self.b_add.clicked.connect(self._add_clicked)
+        self.b_del = QPushButton("删除所选")
+        self.b_del.clicked.connect(self._del_clicked)
+        self.b_up = QPushButton("上移")
+        self.b_up.clicked.connect(lambda: self._move_selected(-1))
+        self.b_down = QPushButton("下移")
+        self.b_down.clicked.connect(lambda: self._move_selected(1))
+        self.b_reset = QPushButton("恢复默认源池")
+        self.b_reset.clicked.connect(self._reset_default)
+        for b in (self.b_probe, self.b_add, self.b_del, self.b_up, self.b_down, self.b_reset):
+            row.addWidget(b)
+        row.addStretch(1)
+        self.b_save = QPushButton("保存并应用")
+        self.b_save.clicked.connect(self.accept)
+        self.b_close = QPushButton("关闭")
+        self.b_close.clicked.connect(self.reject)
+        row.addWidget(self.b_save)
+        row.addWidget(self.b_close)
+        box.addLayout(row)
+
+        self._reload_table()
+        if self.table.rowCount():
+            self.table.selectRow(0)
+
+    # ── 结果与刷新 ──
+    def result_hosts(self):
+        return list(self._hosts)
+
+    def _reload_table(self, keep_row=None):
+        self.table.setRowCount(len(self._hosts))
+        for i, host in enumerate(self._hosts):
+            self.table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
+            self.table.setItem(i, 1, QTableWidgetItem(host))
+            self.table.setItem(i, 2, QTableWidgetItem("默认" if host in core.DEFAULT_HOSTS else "自定义"))
+            res = self._results.get(host)
+            if res is None:
+                st_txt, lat, note = ("检测中…" if host in self._pending else "未检测"), "—", core.HOST_NOTES.get(host, "自定义源站")
+            else:
+                st_txt = res.get("label") or res.get("status") or "—"
+                lat = f"{res.get('latency', 0):.2f}s" if res.get("latency") else "—"
+                note = res.get("detail") or core.HOST_NOTES.get(host, "自定义源站")
+            it_st = QTableWidgetItem(st_txt)
+            if res is None:
+                it_st.setForeground(QColor("#9aa1b8"))
+            elif res.get("ok"):
+                it_st.setForeground(QColor("#2f9e44"))
+            else:
+                it_st.setForeground(QColor("#e03131"))
+            self.table.setItem(i, 3, it_st)
+            self.table.setItem(i, 4, QTableWidgetItem(lat))
+            it_note = QTableWidgetItem(note)
+            it_note.setToolTip(note)
+            self.table.setItem(i, 5, it_note)
+        if keep_row is not None and 0 <= keep_row < len(self._hosts):
+            self.table.selectRow(keep_row)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        r = self.table.currentRow()
+        has = 0 <= r < len(self._hosts)
+        if hasattr(self, "b_del"):
+            self.b_del.setEnabled(has)
+            self.b_up.setEnabled(has and r > 0)
+            self.b_down.setEnabled(has and r < len(self._hosts) - 1)
+        if hasattr(self, "b_probe"):
+            self.b_probe.setEnabled(not self._pending)
+
+    # ── 编辑 ──
+    def _add_host(self, text):
+        host = core.normalize_source_host(text)
+        if not host:
+            return False, "地址格式不对，示例：http://example.com 或 1.2.3.4:8080"
+        if host in self._hosts:
+            return False, f"源站已在列表里：{host}"
+        self._hosts.append(host)
+        self._reload_table(keep_row=len(self._hosts) - 1)
+        return True, f"已添加：{host}"
+
+    def _add_clicked(self):
+        from PySide6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(
+            self, "添加源站",
+            "源站地址（只填域名或 host:port 即可，默认 http://）：")
+        if not ok or not str(text or "").strip():
+            return
+        ok2, msg = self._add_host(text)
+        if not ok2:
+            QMessageBox.warning(self, "添加源站", msg)
+        else:
+            self._set_summary(msg + "（点「检测全部」可测可用性，点「保存并应用」生效）")
+
+    def _remove_row(self, row):
+        if 0 <= row < len(self._hosts):
+            host = self._hosts.pop(row)
+            self._results.pop(host, None)
+            self._reload_table(keep_row=min(row, len(self._hosts) - 1))
+            return host
+        return ""
+
+    def _del_clicked(self):
+        r = self.table.currentRow()
+        if not (0 <= r < len(self._hosts)):
+            return
+        host = self._hosts[r]
+        self._remove_row(r)
+        self._set_summary(f"已从列表移除：{host}（点「保存并应用」生效）")
+
+    def _move_row(self, row, delta):
+        j = row + delta
+        if 0 <= row < len(self._hosts) and 0 <= j < len(self._hosts):
+            self._hosts[row], self._hosts[j] = self._hosts[j], self._hosts[row]
+            self._reload_table(keep_row=j)
+            return True
+        return False
+
+    def _move_selected(self, delta):
+        self._move_row(self.table.currentRow(), delta)
+
+    def _reset_default(self):
+        self._hosts = list(core.DEFAULT_HOSTS)
+        self._results = {}
+        self._reload_table(keep_row=0)
+        self._set_summary("已恢复默认源池（点「保存并应用」生效）")
+
+    def _set_summary(self, text):
+        self.lbl_summary.setText(text)
+
+    # ── 检测（后台并行，UI 线程用定时器收结果） ──
+    def _start_probe(self):
+        if self._pending:
+            return
+        self._probe_gen += 1
+        gen = self._probe_gen
+        self._results = {}
+        self._pending = set(self._hosts)
+        self._reload_table()
+        self.lbl_summary.setText(f"正在检测 {len(self._hosts)} 个源站（并行进行，较慢的源约 15 秒出结果）…")
+        for host in list(self._hosts):
+            t = threading.Thread(target=self._probe_worker, args=(gen, host), daemon=True)
+            t.start()
+        self._probe_timer.start()
+
+    def _probe_worker(self, gen, host):
+        try:
+            res = core.check_source_host(host, self._probe_musicno)
+        except Exception as e:
+            res = {"host": host, "ok": False, "status": "network",
+                   "label": core.SOURCE_STATUS_LABELS.get("network", "连接失败"),
+                   "latency": 0.0, "detail": f"检测异常：{type(e).__name__}", "url_host": ""}
+        self._queue.put((gen, host, res))
+
+    def _drain_probe(self):
+        got_any = False
+        while True:
+            try:
+                gen, host, res = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._probe_gen:
+                continue
+            got_any = True
+            self._pending.discard(host)
+            if host in self._hosts:
+                self._results[host] = res
+        if not got_any and self._pending:
+            return
+        if self._pending:
+            self._reload_table(keep_row=self.table.currentRow())
+            return
+        self._probe_timer.stop()
+        self._reload_table(keep_row=self.table.currentRow())
+        ok_n = sum(1 for r in self._results.values() if r.get("ok"))
+        bad_n = len(self._results) - ok_n
+        if ok_n:
+            self.lbl_summary.setText(f"检测完成：{ok_n} 个可用 · {bad_n} 个暂不可用（可用源会优先被使用）")
+        else:
+            self.lbl_summary.setText(
+                f"检测完成：{bad_n} 个源站都暂时不可用——多数是源站风控试用窗口 / 网络限制，稍后再试；"
+                "也可以点「添加源站…」补充自己的可用源")
+
+    def _stop_probe(self):
+        self._probe_timer.stop()
+        self._probe_gen += 1
+        self._pending.clear()
+
+    def accept(self):
+        self._stop_probe()
+        super().accept()
+
+    def reject(self):
+        self._stop_probe()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop_probe()
+        super().closeEvent(event)
 
 
 class QRLoginDialog(QDialog):
@@ -1771,11 +2768,17 @@ class MainWindow(QMainWindow):
         self._pl_loading = set()
         self._pl_ktv_cache = {}
         self.pl_songs = []
+        self._pl_view = []          # 搜索过滤后当前显示在右侧表里的 [(原序号, 曲目)]
+        self._pl_view_row = {}      # 原序号 -> 右侧表行号（搜索时映射）
         self.pl_current_playlist_id = None
         self._pl_accounts = {}
+        self._pl_cache_sig = None       # r12：歌单缓存进度快照（成功/跳过数变化触发同步）
+        self._pl_cache_refresh_t = 0.0
+        self._pl_cache_failed_titles = []
         # 歌单页「用户 → 歌单」折叠状态：分组键 "acc:<账号id>" / "shared"，持久化到 config.json
         _fold = self.cfg.get("pl_collapsed") or []
         self._pl_collapsed = set(str(x) for x in _fold) if isinstance(_fold, (list, tuple)) else set()
+        self.remote = RemoteServer(controller)  # v1.5.8：扫码点歌服务
         self.setWindowTitle(f"{APP_TITLE} v{VERSION}")
         self.setMinimumSize(1024, 640)
         self.resize(1280, 800)
@@ -1817,6 +2820,11 @@ class MainWindow(QMainWindow):
         self.header_label = QLabel("宅家KTV by沈七")
         self.header_label.setStyleSheet("font-size:18px; font-weight:bold; color:#ffffff;")
         hlay.addWidget(self.header_label)
+        hlay.addStretch(1)
+        # v1.5.8：扫码点歌入口（弹窗显示二维码+地址）
+        self.btn_remote = QPushButton("扫码点歌")
+        self.btn_remote.clicked.connect(self._show_remote_dialog)
+        hlay.addWidget(self.btn_remote)
         self.header_bar = header_bar
         root.addWidget(header_bar)
 
@@ -1861,11 +2869,17 @@ class MainWindow(QMainWindow):
         qtitle_row.addStretch(1)
         b_top = QPushButton("置顶")
         b_top.clicked.connect(self._queue_top)
+        b_up = QPushButton("上移")
+        b_up.clicked.connect(lambda: self._queue_move(-1))
+        b_down = QPushButton("下移")
+        b_down.clicked.connect(lambda: self._queue_move(1))
         b_del = QPushButton("删除")
         b_del.clicked.connect(self._queue_del)
         b_clear = QPushButton("清空")
         b_clear.clicked.connect(lambda: self.controller.clear_queue())
         qtitle_row.addWidget(b_top)
+        qtitle_row.addWidget(b_up)
+        qtitle_row.addWidget(b_down)
         qtitle_row.addWidget(b_del)
         qtitle_row.addWidget(b_clear)
         side.addLayout(qtitle_row)
@@ -2142,6 +3156,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.cache_search = QLineEdit()
         self.cache_search.setPlaceholderText("在已缓存的歌里搜歌名 / 歌手")
+        self.cache_search.setClearButtonEnabled(True)
         self.cache_search.textChanged.connect(lambda _t: self._refresh_cache_table())
         b_refresh = QPushButton("刷新")
         b_refresh.clicked.connect(self._refresh_cache_table)
@@ -2235,10 +3250,10 @@ class MainWindow(QMainWindow):
                 }
             song["_cache_size"] = sz
             songs.append(song)
-        kw = self.cache_search.text().strip().lower()
+        kw = self.cache_search.text().strip()
         if kw:
             songs = [s for s in songs
-                     if kw in (s.get("title", "") + " " + s.get("singer", "")).lower()]
+                     if kw_match(kw, s.get("title", ""), s.get("singer", ""), s.get("filename", ""))]
         songs.sort(key=lambda s: s.get("title", ""))
         self.cache_table.set_songs(songs)
         cache_dir = (self.cfg.get("cache_dir") or "").strip()
@@ -2387,6 +3402,7 @@ class MainWindow(QMainWindow):
                 log(f"[cache-del] remove failed {p}: {e}")
                 fails.append(s.get("title", "") or os.path.basename(p))
         self._refresh_cache_table()
+        self._pl_refresh_cached_marks()
         if fails:
             QMessageBox.warning(
                 self, "删除缓存",
@@ -2471,6 +3487,13 @@ class MainWindow(QMainWindow):
         self.pl_title_label = QLabel("在左侧选择一个歌单，这里会显示歌单里的歌曲和点播状态")
         self.pl_title_label.setWordWrap(True)
         rv.addWidget(self.pl_title_label)
+        srow = QHBoxLayout()
+        self.pl_search = QLineEdit()
+        self.pl_search.setPlaceholderText("在当前歌单里搜歌名 / 歌手")
+        self.pl_search.setClearButtonEnabled(True)
+        self.pl_search.textChanged.connect(lambda _t: self._pl_refilter_songs())
+        srow.addWidget(self.pl_search, 1)
+        rv.addLayout(srow)
         self.pl_table = QTableWidget(0, 4)
         self.pl_table.setHorizontalHeaderLabels(["#", "歌名", "歌手", "点播状态"])
         self.pl_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -2498,17 +3521,34 @@ class MainWindow(QMainWindow):
         b2.clicked.connect(self._pl_play_selected)
         b3 = QPushButton("全部点歌（可点播）")
         b3.clicked.connect(self._pl_order_all)
+        self.pl_cache_btn = QPushButton("缓存歌单")
+        self.pl_cache_btn.setToolTip(
+            "把当前歌单里可点播的歌曲全部下载到本地缓存（已缓存的自动跳过），\n"
+            "缓存后没网也能播放「我的缓存」里的这些歌")
+        self.pl_cache_btn.clicked.connect(self._pl_cache_selected_playlist)
+        self.pl_cache_stop_btn = QPushButton("停止缓存")
+        self.pl_cache_stop_btn.setToolTip("停止批量缓存（已经下载完的会保留）")
+        self.pl_cache_stop_btn.clicked.connect(self._pl_cache_stop)
+        self.pl_cache_stop_btn.setVisible(False)
         self.pl_progress = QLabel("")
         self.pl_progress.setStyleSheet("color:#9aa1b8;")
+        self.pl_cache_label = QLabel("")
+        self.pl_cache_label.setStyleSheet("color:#9aa1b8;")
         hint = QLabel("歌单歌曲会自动匹配曲库：✓ 可点播=曲库有；未收录=曲库暂无")
         hint.setStyleSheet("color:#9aa1b8;")
         rrow.addWidget(b1)
         rrow.addWidget(b2)
         rrow.addWidget(b3)
+        rrow.addWidget(self.pl_cache_btn)
+        rrow.addWidget(self.pl_cache_stop_btn)
         rrow.addWidget(self.pl_progress)
         rrow.addStretch(1)
-        rrow.addWidget(hint)
         rv.addLayout(rrow)
+        crow = QHBoxLayout()
+        crow.addWidget(self.pl_cache_label)
+        crow.addStretch(1)
+        crow.addWidget(hint)
+        rv.addLayout(crow)
         split.addWidget(right)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 3)
@@ -2696,8 +3736,7 @@ class MainWindow(QMainWindow):
             self._pl_item_selected(target_item, None)
         elif not playlists:
             self.pl_current_playlist_id = None
-            self.pl_table.setRowCount(0)
-            self.pl_songs = []
+            self._pl_reset_view()
             self.pl_title_label.setText("在左侧选择一个歌单，这里会显示歌单里的歌曲和点播状态")
 
     def _pl_update_item_text(self, pid):
@@ -2712,32 +3751,81 @@ class MainWindow(QMainWindow):
                 it.setText(("    " if acct is not None else "    ") + self._pl_playlist_item_text(pl, acct))
                 break
 
+    def _pl_reset_view(self, songs=None):
+        """清空右侧曲目表与行号映射（songs 传 None 视为空歌单）。"""
+        self.pl_songs = list(songs or [])
+        self._pl_view = []
+        self._pl_view_row = {}
+        self.pl_table.setRowCount(0)
+
+    def _pl_song_cached(self, row):
+        """歌单某一行（已匹配曲库的）是否已下载到本地缓存。"""
+        if not row or row.get("matched") != 1:
+            return False
+        s = self._pl_ktv_song(row)
+        try:
+            return bool(s and self.controller.is_cached(s))
+        except Exception:
+            return False
+
+    def _pl_cached_count(self, rows=None):
+        rows = self.pl_songs if rows is None else rows
+        return sum(1 for r in rows if r.get("matched") == 1 and self._pl_song_cached(r))
+
     def _pl_set_status_cell(self, row_idx, matched):
-        txt = "✓ 可点播" if matched == 1 else ("未收录" if matched == 2 else "匹配中…")
+        cached = False
+        if matched == 1 and 0 <= row_idx < len(getattr(self, "pl_songs", [])):
+            cached = self._pl_song_cached(self.pl_songs[row_idx])
+        if matched == 1:
+            txt = "✓ 已缓存" if cached else "✓ 可点播"
+        else:
+            txt = "未收录" if matched == 2 else "匹配中…"
         item = QTableWidgetItem(txt)
         if matched == 2:
             item.setForeground(QColor("#9aa1b8"))
-        if 0 <= row_idx < self.pl_table.rowCount():
-            self.pl_table.setItem(row_idx, 3, item)
+        elif cached:
+            item.setForeground(QColor("#ffd94d"))
+        vr = self._pl_view_row.get(row_idx, row_idx)
+        if 0 <= vr < self.pl_table.rowCount():
+            self.pl_table.setItem(vr, 3, item)
+
+    def _pl_refilter_songs(self, *_args):
+        """当前歌单内搜索：按关键词重绘右侧曲目表（保留原歌单序号）。"""
+        pid = getattr(self, "pl_current_playlist_id", None)
+        if pid:
+            self._pl_show_playlist(pid)
 
     def _pl_show_playlist(self, pid):
         store = self._pl_store()
         pl = store.get_playlist(pid)
         if not pl:
-            self.pl_table.setRowCount(0)
-            self.pl_songs = []
+            self._pl_reset_view()
             return
         rows = store.get_songs(pid)
         self.pl_songs = rows
+        kw = self.pl_search.text().strip() if hasattr(self, "pl_search") else ""
+        view = [(i, r) for i, r in enumerate(rows)
+                if kw_match(kw, r.get("title", ""), r.get("singer", ""))]
+        self._pl_view = view
+        self._pl_view_row = {i: vr for vr, (i, _r) in enumerate(view)}
+        self.pl_table.setRowCount(len(view))
+        for vr, (i, r) in enumerate(view):
+            self.pl_table.setItem(vr, 0, QTableWidgetItem(str(i + 1)))
+            self.pl_table.setItem(vr, 1, QTableWidgetItem(r.get("title", "")))
+            self.pl_table.setItem(vr, 2, QTableWidgetItem(r.get("singer", "")))
+            self._pl_set_status_cell(i, r.get("matched"))
+        self._pl_update_title(pid, rows)
+
+    def _pl_update_title(self, pid, rows=None):
+        """重算歌单标题（曲目数 / 可点播 / 已缓存 / 匹配状态）。"""
+        store = self._pl_store()
+        pl = store.get_playlist(pid) or {}
+        rows = self.pl_songs if rows is None else rows
+        kw = self.pl_search.text().strip() if hasattr(self, "pl_search") else ""
+        view = getattr(self, "_pl_view", []) if kw else rows
         total = len(rows)
         matched = sum(1 for r in rows if r.get("matched") == 1)
         pending = sum(1 for r in rows if not r.get("matched"))
-        self.pl_table.setRowCount(total)
-        for i, r in enumerate(rows):
-            self.pl_table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
-            self.pl_table.setItem(i, 1, QTableWidgetItem(r.get("title", "")))
-            self.pl_table.setItem(i, 2, QTableWidgetItem(r.get("singer", "")))
-            self._pl_set_status_cell(i, r.get("matched"))
         acct_txt = ""
         if pl.get("account_id"):
             a = self._pl_accounts.get(pl["account_id"]) or store.get_account(pl["account_id"])
@@ -2747,12 +3835,35 @@ class MainWindow(QMainWindow):
         state = ""
         if not rows:
             state = "（还没有歌曲，点左下「刷新」读取）"
+        elif kw and not view:
+            state = f"（没有匹配「{kw}」的歌曲）"
         elif pending and pid not in self._pl_loading:
             state = f"（还有 {pending} 首待匹配，稍候自动开始）"
         elif pid in self._pl_loading and pending:
-            state = f"（正在匹配曲库 0/{total}…）"
+            state = "（正在匹配曲库…）"
+        kw_txt = f" · 搜索「{kw}」命中 {len(view)} 首" if kw else ""
+        cached_txt = ""
+        if matched:
+            cached_txt = f"，已缓存 {self._pl_cached_count(rows)} 首"
         self.pl_title_label.setText(
-            f"《{pl.get('name', '')}》{plat_txt}{acct_txt} · 共 {total} 首，可点播 {matched} 首{state}")
+            f"《{pl.get('name', '')}》{plat_txt}{acct_txt} · 共 {total} 首，"
+            f"可点播 {matched} 首{cached_txt}{state}{kw_txt}")
+
+    def _pl_refresh_cached_marks(self):
+        """缓存有变动（歌单批量缓存逐首完成 / 下载完成 / 删除缓存）后，
+        就地刷新歌单页每行的「已缓存」标记与标题里的已缓存数量，不重建表格。"""
+        try:
+            pid = getattr(self, "pl_current_playlist_id", None)
+            if not pid or not hasattr(self, "pl_table"):
+                return
+            for i in list(getattr(self, "_pl_view_row", {}).keys()):
+                if 0 <= i < len(getattr(self, "pl_songs", [])):
+                    r = self.pl_songs[i]
+                    self._pl_set_status_cell(i, r.get("matched"))
+            if "· 共 " in self.pl_title_label.text():
+                self._pl_update_title(pid)
+        except Exception as e:  # noqa: BLE001
+            log(f"[playlist] refresh cached marks failed: {type(e).__name__}: {e}")
 
     def _pl_ktv_song(self, row):
         """歌单曲目反查曲库里对应的 KTV 歌曲（带缓存）。"""
@@ -2998,16 +4109,7 @@ class MainWindow(QMainWindow):
             self._pl_set_status_cell(r, matched)
         self.pl_progress.setText(f"正在匹配曲库 {idx}/{total}…")
         if idx == total or idx % 10 == 0:
-            m = sum(1 for s in self.pl_songs if s.get("matched") == 1)
-            pl = self._pl_store().get_playlist(pid) or {}
-            acct_txt = ""
-            if pl.get("account_id"):
-                a = self._pl_accounts.get(pl["account_id"])
-                if a:
-                    acct_txt = f" · {a.get('nickname', '')}"
-            plat_txt = plimport.PLATFORM_NAMES.get(pl.get("platform", ""), "")
-            self.pl_title_label.setText(
-                f"《{pl.get('name', '')}》{plat_txt}{acct_txt} · 共 {total} 首，可点播 {m} 首")
+            self._pl_update_title(pid)
 
     def _playlist_import_link(self):
         text = self.pl_link_input.text().strip()
@@ -3121,8 +4223,7 @@ class MainWindow(QMainWindow):
         cur_pl = store.get_playlist(self.pl_current_playlist_id) if self.pl_current_playlist_id else None
         if cur_pl and cur_pl.get("account_id") == aid:
             self.pl_current_playlist_id = None
-            self.pl_table.setRowCount(0)
-            self.pl_songs = []
+            self._pl_reset_view()
         store.delete_account(aid)
         self._refresh_playlist_tree()
         self.statusBar().showMessage(f"已删除用户「{acct.get('nickname', '')}」及其歌单")
@@ -3209,10 +4310,17 @@ class MainWindow(QMainWindow):
     def _pl_table_double_clicked(self, row, _col):
         self._pl_order_row(row)
 
+    def _pl_view_song_at(self, row):
+        """右侧表第 row 行对应的曲目（搜索过滤后按可见行取）。"""
+        view = getattr(self, "_pl_view", None)
+        if view is not None:
+            return view[row][1] if 0 <= row < len(view) else None
+        return self.pl_songs[row] if 0 <= row < len(self.pl_songs) else None
+
     def _pl_order_row(self, row, play=False):
-        if not (0 <= row < len(self.pl_songs)):
+        r = self._pl_view_song_at(row)
+        if r is None:
             return False
-        r = self.pl_songs[row]
         song = self._pl_ktv_song(r) if r.get("matched") == 1 else None
         if not song:
             self.statusBar().showMessage("这首歌暂未收录到曲库，换一首试试；也可以右键歌单点「刷新歌曲」重新匹配")
@@ -3269,10 +4377,140 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"已加入已点列表 {added} 首（共 {len(songs)} 首可点播，其余已在列表或正在播放）")
 
+    # ── 歌单导入：批量缓存到本地（「缓存歌单」） ──
+    def _pl_cache_selected_playlist(self):
+        if self.controller.is_playlist_caching():
+            self.statusBar().showMessage("歌单缓存正在进行中，请稍候或先点「停止缓存」")
+            return
+        pid = getattr(self, "pl_current_playlist_id", None)
+        if not pid or not self.pl_songs:
+            self.statusBar().showMessage("请先在左侧选择一个歌单")
+            return
+        songs, seen = [], set()
+        for r in self.pl_songs:
+            if r.get("matched") != 1:
+                continue
+            s = self._pl_ktv_song(r)
+            if not s or s.get("id") in seen:
+                continue
+            seen.add(s.get("id"))
+            songs.append(s)
+        pl = self._pl_store().get_playlist(pid) or {}
+        name = pl.get("name", "")
+        if not songs:
+            self.statusBar().showMessage("这个歌单里还没有可点播的歌，稍等匹配完成或右键「刷新歌曲」")
+            return
+        pending = [s for s in songs if not self.controller.is_cached(s)]
+        already = len(songs) - len(pending)
+        if not pending:
+            msg = f"《{name}》里可点播的 {len(songs)} 首歌都已经缓存到本地了，无需重复下载。"
+            # r12：不再弹窗打断，只在歌单页标签和状态栏提示
+            self.pl_cache_label.setText(
+                f"已全部缓存：{len(songs)}/{len(songs)} 首，无需重复下载")
+            self.statusBar().showMessage(msg)
+            self._refresh_cache_table()
+            self._pl_refresh_cached_marks()
+            return
+        ret = QMessageBox.question(
+            self, "缓存歌单",
+            f"把《{name}》里可点播的 {len(songs)} 首歌缓存到本地吗？\n"
+            f"其中 {already} 首已缓存会自动跳过，本次需下载 {len(pending)} 首。\n"
+            "下载过程中可随时点「停止缓存」，已下载完的会保留；下载期间可正常点歌播放。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if ret != QMessageBox.Yes:
+            return
+        if not self.controller.cache_playlist_songs(songs, playlist_id=pid):
+            self.statusBar().showMessage("歌单缓存正在进行中，请稍候")
+            return
+        self._pl_cache_sig = None
+        self._pl_cache_refresh_t = 0.0
+        self._pl_cache_failed_titles = []
+        self.pl_cache_btn.setEnabled(False)
+        self.pl_cache_stop_btn.setVisible(True)
+        self.pl_cache_stop_btn.setEnabled(True)
+        self.pl_cache_label.setToolTip("")
+        self.pl_cache_label.setText(
+            f"准备缓存《{name}》：共 {len(songs)} 首（已缓存 {already} 首将自动跳过）")
+        self.statusBar().showMessage(
+            f"开始缓存歌单《{name}》：{len(pending)} 首待下载（已缓存 {already} 首自动跳过）")
+
+    def _pl_cache_stop(self):
+        if not self.controller.is_playlist_caching():
+            return
+        self.controller.cancel_playlist_cache()
+        self.pl_cache_stop_btn.setEnabled(False)
+        self.statusBar().showMessage("正在停止歌单缓存（当前这首下载完就停）…")
+
+    def _on_pl_cache_progress(self, st):
+        if not hasattr(self, "pl_cache_label"):
+            return
+        total = int(st.get("total") or 0)
+        done = int(st.get("done") or 0)
+        cur = st.get("current") or ""
+        pct = int(st.get("pct") or 0)
+        txt = (f"缓存中 {done}/{total}（成功 {st.get('ok', 0)} · 跳过已缓存 {st.get('skipped', 0)}"
+               f" · 失败 {st.get('failed', 0)}）")
+        if cur:
+            txt += f" · 正在处理：{cur}"
+        if pct:
+            txt += f"（{pct}%）"
+        self.pl_cache_label.setText(txt)
+        # r12：只要「成功 / 跳过已缓存」数量有变化，就同步刷新「我的缓存」和歌单页
+        # 的已缓存标记（不依赖逐首信号必达，节流 0.3s 防止已缓存歌连续跳过时刷屏）
+        ok = int(st.get("ok") or 0)
+        skipped = int(st.get("skipped") or 0)
+        sig = (ok, skipped)
+        now = time.time()
+        if sig != getattr(self, "_pl_cache_sig", None) and (
+                now - getattr(self, "_pl_cache_refresh_t", 0.0) >= 0.3
+                or done >= total):
+            self._pl_cache_sig = sig
+            self._pl_cache_refresh_t = now
+            self._refresh_cache_table()
+            self._pl_refresh_cached_marks()
+
+    def _on_pl_cache_done(self, st):
+        if not hasattr(self, "pl_cache_label"):
+            return
+        stopped = st.get("state") == "stopped"
+        ok = int(st.get("ok") or 0)
+        skipped = int(st.get("skipped") or 0)
+        failed = int(st.get("failed") or 0)
+        total = int(st.get("total") or 0)
+        self._pl_cache_sig = None
+        self.pl_cache_btn.setEnabled(True)
+        self.pl_cache_stop_btn.setVisible(False)
+        self.pl_cache_stop_btn.setEnabled(True)
+        head = "已停止缓存" if stopped else "缓存完成"
+        summary = f"{head}：成功 {ok} 首 · 跳过已缓存 {skipped} 首 · 失败 {failed} 首（共 {total} 首）"
+        failed_titles = list(st.get("failed_titles") or [])
+        self._pl_cache_failed_titles = failed_titles
+        self.pl_cache_label.setText(summary)
+        if failed_titles:
+            shown = "、".join(failed_titles[:12])
+            more = f" 等 {len(failed_titles)} 首" if len(failed_titles) > 12 else ""
+            tip = f"这次没下载成功的歌：{shown}{more}\n稍后再点「缓存歌单」会接着下，已缓存的自动跳过"
+            self.pl_cache_label.setToolTip(tip)
+            self.statusBar().showMessage(
+                f"{summary}　以下歌曲这次没下载成功（稍后再点「缓存歌单」可继续）：{shown}{more}")
+        else:
+            self.pl_cache_label.setToolTip("")
+            self.statusBar().showMessage(summary)
+        # r12：缓存结束不再弹窗，结果只显示在歌单页标签 / 状态栏 / 悬停提示里
+        self._refresh_cache_table()
+        self._pl_refresh_cached_marks()
+
     # ── 历史歌曲记录页签（v1.5.7） ──
     def _build_history_tab(self):
         w = QWidget()
         box = QVBoxLayout(w)
+        hrow = QHBoxLayout()
+        self.history_search = QLineEdit()
+        self.history_search.setPlaceholderText("在历史记录里搜歌名 / 歌手")
+        self.history_search.setClearButtonEnabled(True)
+        self.history_search.textChanged.connect(lambda _t: self._refresh_history())
+        hrow.addWidget(self.history_search, 1)
+        box.addLayout(hrow)
         self.history_info_label = QLabel("历史记录：—")
         box.addWidget(self.history_info_label)
         self.history_table = QTableWidget(0, 4)
@@ -3311,19 +4549,25 @@ class MainWindow(QMainWindow):
         return w
 
     def _history_song_at(self, row):
-        hist = self.controller.played_history
+        hist = getattr(self, "_history_view", None)
+        if hist is None:
+            hist = self.controller.played_history
         if 0 <= row < len(hist):
             song = dict(hist[row])
             song.pop("played_at", None)
             return song
         return None
 
-    def _refresh_history(self):
+    def _refresh_history(self, *_args):
         if not hasattr(self, "history_table"):
             return
         hist = self.controller.played_history
-        self.history_table.setRowCount(len(hist))
-        for i, sng in enumerate(hist):
+        kw = self.history_search.text().strip() if hasattr(self, "history_search") else ""
+        view = [sng for sng in hist
+                if kw_match(kw, sng.get("title", ""), sng.get("singer", ""))]
+        self._history_view = view
+        self.history_table.setRowCount(len(view))
+        for i, sng in enumerate(view):
             ts = int(sng.get("played_at") or 0)
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "—"
             source = "本地" if str(sng.get("id", "")).startswith("local:") else "云端"
@@ -3331,8 +4575,9 @@ class MainWindow(QMainWindow):
             self.history_table.setItem(i, 1, QTableWidgetItem(sng.get("singer", "")))
             self.history_table.setItem(i, 2, QTableWidgetItem(when))
             self.history_table.setItem(i, 3, QTableWidgetItem(source))
+        extra = f"，搜索「{kw}」命中 {len(view)} 首" if kw else ""
         self.history_info_label.setText(
-            f"历史记录：{len(hist)} 首（最近播放的在最上面，双击可点歌）")
+            f"历史记录：{len(hist)} 首{extra}（最近播放的在最上面，双击可点歌）")
 
     def _history_order(self, row):
         song = self._history_song_at(row)
@@ -3643,6 +4888,29 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         box.addLayout(row)
 
+        # v1.5.8：扫码点歌开关（局域网服务；首次开防火墙弹窗请点允许）
+        row = QHBoxLayout()
+        self.remote_check = QCheckBox("开启扫码点歌（手机扫码搜歌、点歌）")
+        self.remote_check.setChecked(bool(self.cfg.get("remote_enabled", True)))
+        row.addWidget(self.remote_check)
+        row.addWidget(QLabel(
+            "手机和电脑需在同一局域网；首次使用若系统防火墙弹窗请点「允许」"
+            if _IS_DARWIN else
+            "手机和电脑需在同一局域网；首次使用防火墙弹窗请点「允许访问」"))
+        row.addStretch(1)
+        box.addLayout(row)
+
+        # r13：歌曲源站点查看 / 检测 / 自定义源池
+        row = QHBoxLayout()
+        row.addWidget(QLabel("歌曲源站点"))
+        self.sources_label = QLabel(self._sources_summary_text())
+        row.addWidget(self.sources_label)
+        row.addStretch(1)
+        self.b_sources = QPushButton("查看 / 检测源站点…")
+        self.b_sources.clicked.connect(self._open_sources_dialog)
+        row.addWidget(self.b_sources)
+        box.addLayout(row)
+
         b_save = QPushButton("保存设置")
         b_save.clicked.connect(self._save_settings)
         box.addWidget(b_save)
@@ -3696,6 +4964,10 @@ class MainWindow(QMainWindow):
         c.update_progress.connect(self._on_update_progress)
         c.update_downloaded.connect(self._on_update_downloaded)
         c.update_failed.connect(self._on_update_failed)
+        c.playlist_cache_progress.connect(self._on_pl_cache_progress)
+        c.playlist_cache_done.connect(self._on_pl_cache_done)
+        c.song_cached.connect(self._on_song_cached)
+        c.remote_action.connect(self._on_remote_action)
         # v1.6 自定义版：切到「我的缓存」时自动刷新列表
         self.tabs.currentChanged.connect(self._on_tab_changed)
         # v1.6.1 自定义版：歌单导入后台线程 → UI 线程
@@ -3711,6 +4983,7 @@ class MainWindow(QMainWindow):
                 self._refresh_cache_table()
             elif self.tabs.widget(index) is self.pl_tab:
                 self._refresh_playlist_tree(keep_selection=True)
+                self._pl_refresh_cached_marks()
         except Exception:
             pass
 
@@ -3718,6 +4991,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"下载完成：{song.get('title', '')}")
         # v1.6 自定义版：新下载的歌立刻出现在「我的缓存」
         self._refresh_cache_table()
+        # r11：同时把歌单页对应歌曲的「已缓存」标记刷新
+        self._pl_refresh_cached_marks()
+
+    def _on_song_cached(self, song):
+        """r11：歌单批量缓存每下完一首，立即同步「我的缓存」列表与歌单页已缓存标记。"""
+        self._refresh_cache_table()
+        self._pl_refresh_cached_marks()
 
     # ── 初始化 ──
     def _init_player_and_db(self):
@@ -3780,6 +5060,8 @@ class MainWindow(QMainWindow):
         self.controller.start_local_scan(quiet_if_unset=True)
         self._refresh_history()
         self._refresh_cache_table()
+        # v1.5.8：扫码点歌服务（默认开，设置可关；只绑局域网）
+        self._start_remote()
         # v1.5.7：启动后台检查软件更新（可关；连不上静默，不打扰）
         if not _IS_DARWIN and self.cfg.get("auto_update_check", True):
             QTimer.singleShot(
@@ -3922,7 +5204,10 @@ class MainWindow(QMainWindow):
         self.queue_list.clear()
         for i, s in enumerate(self.controller.queue):
             prefix = "下一首 · " if i == 0 else f"{i + 1}. "
-            item = self.queue_list.addItem(f"{prefix}{s.get('title', '')} - {s.get('singer', '')}")
+            owner = self.controller.order_owner.get(s.get("id"), "")
+            by = f"（{owner} 点）" if owner else ""
+            item = self.queue_list.addItem(
+                f"{prefix}{s.get('title', '')} - {s.get('singer', '')}{by}")
             if i == 0:
                 it = self.queue_list.item(0)
                 if it is not None:
@@ -3937,6 +5222,18 @@ class MainWindow(QMainWindow):
         row = self.queue_list.currentRow()
         if 0 <= row < len(self.controller.queue):
             self.controller.move_to_next(self.controller.queue[row]["id"])
+            self.queue_list.setCurrentRow(0)
+
+    def _queue_move(self, offset):
+        """已点列表上移/下移选中项（手机点歌页也可以调顺序）。"""
+        row = self.queue_list.currentRow()
+        if 0 <= row < len(self.controller.queue):
+            sid = self.controller.queue[row]["id"]
+            moved, _ = self.controller.move_in_queue(sid, offset=offset)
+            if moved:
+                ids = [s["id"] for s in self.controller.queue]
+                if sid in ids:
+                    self.queue_list.setCurrentRow(ids.index(sid))
 
     def _queue_del(self):
         row = self.queue_list.currentRow()
@@ -3951,11 +5248,15 @@ class MainWindow(QMainWindow):
             self.btn_vocal.setEnabled(not is_local)
             self.btn_vocal.setToolTip("本地 MV 为单音轨，无原唱/伴唱切换" if is_local else "")
         nxt = self.controller.queue[0] if self.controller.queue else None
+        cur_owner = self.controller.current_owner or ""
+        nxt_owner = (self.controller.order_owner.get(nxt.get("id"), "") if nxt else "")
+        cur_by = f"（{cur_owner} 点）" if cur_owner else ""
+        nxt_by = f"（{nxt_owner} 点）" if nxt_owner else ""
         self.now_label.setText(
-            f"正在播放：{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "未播放"
+            f"正在播放：{cur.get('title', '')} - {cur.get('singer', '')}{cur_by}" if cur else "未播放"
         )
-        cur_txt = f"{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "—"
-        nxt_txt = f"{nxt.get('title', '')} - {nxt.get('singer', '')}" if nxt else "—"
+        cur_txt = f"{cur.get('title', '')} - {cur.get('singer', '')}{cur_by}" if cur else "—"
+        nxt_txt = f"{nxt.get('title', '')} - {nxt.get('singer', '')}{nxt_by}" if nxt else "—"
         self.header_label.setText(f"当前：{cur_txt}　　下一首：{nxt_txt}")
         # v1.6 自定义版：同步全屏顶部浮层
         if self._fs_overlay is not None:
@@ -4016,6 +5317,17 @@ class MainWindow(QMainWindow):
 
     def _refresh_vocal_btn(self):
         self.btn_vocal.setText("原唱" if self.cfg.get("vocal_original", True) else "伴唱")
+
+    def _on_remote_action(self, action, payload):
+        """手机点歌页发来的操作（HTTP 线程 emit → 这里在 GUI 线程执行）。"""
+        if action == "vocal":
+            self.cfg["vocal_original"] = bool(payload)
+            save_config(self.cfg)
+            self._refresh_vocal_btn()
+            if self.player and self.controller.current:
+                self.player.apply_vocal(self.controller.current)
+            self.statusBar().showMessage(
+                "原唱" if self.cfg["vocal_original"] else "伴唱")
 
     def _volume_changed(self, v):
         self.cfg["music_volume"] = int(v)
@@ -4321,7 +5633,14 @@ class MainWindow(QMainWindow):
             self._apply_skin(self.cfg["skin"])
         if hasattr(self, "auto_random_check"):
             self.cfg["auto_random"] = bool(self.auto_random_check.isChecked())
+        if hasattr(self, "remote_check"):
+            self.cfg["remote_enabled"] = bool(self.remote_check.isChecked())
         save_config(self.cfg)
+        # v1.5.8：扫码点歌开关保存后立即生效
+        if self.cfg.get("remote_enabled", True):
+            self._start_remote()
+        else:
+            self.remote.stop()
         os.makedirs(self.cfg["cache_dir"], exist_ok=True)
         if self.player and self.controller.current:
             self.player.apply_vocal(self.controller.current)
@@ -4332,9 +5651,110 @@ class MainWindow(QMainWindow):
             self.controller.start_local_scan()
         # v1.6 自定义版：缓存目录可能变了，刷新「我的缓存」
         self._refresh_cache_table()
+        self._pl_refresh_cached_marks()
+
+    # ── 歌曲源站点查看 / 检测（r13） ──
+    def _saved_source_hosts(self):
+        out = []
+        for h in (self.cfg.get("source_hosts") or []):
+            n = core.normalize_source_host(h)
+            if n and n not in out:
+                out.append(n)
+        return out
+
+    def _sources_summary_text(self):
+        saved = self._saved_source_hosts()
+        if saved:
+            return f"自定义源池：{len(saved)} 个（自动轮转，成功置顶 / 失败沉底）"
+        return f"默认源池：{len(core.DEFAULT_HOSTS)} 个（自动轮转，成功置顶 / 失败沉底）"
+
+    def _refresh_sources_label(self):
+        if hasattr(self, "sources_label"):
+            self.sources_label.setText(self._sources_summary_text())
+
+    def _open_sources_dialog(self):
+        saved = self._saved_source_hosts()
+        hosts = saved if saved else list(core.DEFAULT_HOSTS)
+        dlg = SourceDialog(hosts, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_hosts = []
+        for h in (dlg.result_hosts() or []):
+            n = core.normalize_source_host(h)
+            if n and n not in new_hosts:
+                new_hosts.append(n)
+        if not new_hosts:
+            new_hosts = list(core.DEFAULT_HOSTS)
+        if list(new_hosts) == list(core.DEFAULT_HOSTS):
+            self.cfg.pop("source_hosts", None)
+        else:
+            self.cfg["source_hosts"] = list(new_hosts)
+        applied = self.controller.resolver.set_hosts(new_hosts)
+        save_config(self.cfg)
+        self._refresh_sources_label()
+        self.statusBar().showMessage(
+            f"已应用源站点设置：共 {len(applied)} 个源站（按优先级自动轮转，成功置顶 / 失败沉底）")
+        log(f"[sources] pool applied n={len(applied)} custom={bool(self.cfg.get('source_hosts'))}")
+
+    # ── 扫码点歌（同步上游 v1.5.8） ──
+    def _start_remote(self):
+        if not self.cfg.get("remote_enabled", True):
+            return
+        url = self.remote.start()
+        if url:
+            self.statusBar().showMessage(f"扫码点歌已开启：{url}")
+        else:
+            self.statusBar().showMessage(
+                "扫码点歌未能启动（没找到局域网地址或端口被占用）")
+
+    def _show_remote_dialog(self):
+        from PySide6.QtWidgets import QDialogButtonBox
+
+        if not self.cfg.get("remote_enabled", True):
+            QMessageBox.information(
+                self, "扫码点歌",
+                "扫码点歌服务已关闭。\n请在「设置」里勾选「开启扫码点歌」并保存后重试。")
+            return
+        url = self.remote.url or self.remote.start()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("扫码点歌")
+        box = QVBoxLayout(dlg)
+        if url:
+            try:
+                qr_label = QLabel()
+                qr_label.setPixmap(qr_pixmap(url, 320))
+                qr_label.setAlignment(Qt.AlignCenter)
+                box.addWidget(qr_label)
+            except Exception as e:
+                log(f"[remote] qr render failed {type(e).__name__}: {e}")
+            addr = QLabel(f"手机扫码，或在浏览器打开：\n{url}")
+            addr.setAlignment(Qt.AlignCenter)
+            addr.setStyleSheet("font-size:17px; font-weight:bold;")
+            addr.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            box.addWidget(addr)
+            hint = QLabel(
+                "手机和电脑要在同一个 WiFi/局域网。\n"
+                + ("首次使用若 macOS 防火墙弹窗问是否允许接受传入连接，"
+                   "请点「允许」。" if _IS_DARWIN else
+                   "首次使用若 Windows 防火墙弹窗，请点「允许访问」。"))
+            hint.setAlignment(Qt.AlignCenter)
+            box.addWidget(hint)
+        else:
+            box.addWidget(QLabel(
+                "扫码点歌未能启动：没找到局域网地址，或端口被占用。\n"
+                "请确认电脑已连上局域网/WiFi 后重试。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        box.addWidget(buttons)
+        dlg.exec()
 
     def closeEvent(self, event):
         self.controller.shutting_down = True
+        try:
+            self.controller.cancel_playlist_cache()
+        except Exception:
+            pass
         # v1.6 自定义版：独立置顶的全屏浮层随主窗口一起关掉，避免残留窗口拖住进程
         if self._fs_overlay is not None:
             try:
@@ -4363,6 +5783,10 @@ class MainWindow(QMainWindow):
         log(f"[ui] close: state saved queue={len(self.controller.queue)} pos={self.controller.position:.1f}")
         try:
             self._heartbeat.stop()
+        except Exception:
+            pass
+        try:
+            self.remote.stop()
         except Exception:
             pass
         if self.player:
@@ -4568,12 +5992,27 @@ def run_selftest():
         assert not core.validate_song_url("http://wb66.cn/abc/10188555.ts", mno), "announcement url accepted"
         assert not core.validate_song_url(f"http://x.wb66.cn/{mno}.ts", mno), "announcement subdomain accepted"
         assert not core.validate_song_url("http://cdn.example.com/cloud-song/99999999.ts", mno), "wrong musicno accepted"
-        assert core.DEFAULT_HOSTS[0] == "http://e.ac19.cn", f"hosts={core.DEFAULT_HOSTS}"
-        for _bad in ("mm.kk456.top", "z.w345.my", "b.sktv.top", "desktok.top"):
-            assert not any(_bad in h for h in core.DEFAULT_HOSTS), f"dead host still listed: {_bad}"
+        assert not core.validate_song_url({"diagnostic_only": True}, mno), "non-str url accepted"
+        assert core.DEFAULT_HOSTS[0] == "http://w345.my", f"hosts={core.DEFAULT_HOSTS}"
+        assert len(core.DEFAULT_HOSTS) == 8, f"hosts={core.DEFAULT_HOSTS}"
+        for _need in ("http://b.sktv.top", "http://z.w345.my"):
+            assert _need in core.DEFAULT_HOSTS, f"backup host missing: {_need}"
+        # r13 源站工具：地址规范化 / 自定义源池 / 检测返回结构
+        assert core.normalize_source_host("w345.my/") == "http://w345.my"
+        assert core.normalize_source_host("https://a.example:8443/x?y=1") == "https://a.example:8443"
+        assert core.normalize_source_host("   ") == ""
+        assert core.check_source_host("")["status"] == "invalid"
+        _bad_probe = core.check_source_host("ftp://x")
+        assert _bad_probe["ok"] is False and _bad_probe["status"] == "invalid"
         # 取址换源：第一源发公告地址必须被拒并沉底，第二源真歌地址通过
         rsv = core.SongUrlResolver(logger=log)
         _hosts = list(rsv.hosts)
+        assert len(_hosts) == 8
+        rsv.set_hosts(["http://a.example/", "http://b.example:81/x", "http://a.example"])
+        assert rsv.hosts == ["http://a.example", "http://b.example:81"], rsv.hosts
+        assert rsv.is_custom_pool() is True
+        rsv.reset_hosts()
+        assert rsv.hosts == list(core.DEFAULT_HOSTS) and rsv.is_custom_pool() is False
         rsv._fetch_token = lambda host: "tok"
         rsv._fetch_song_url = lambda host, token, musicno, resolution: (
             "http://wb66.cn/abc/10188555.ts" if host == _hosts[0]
@@ -4799,27 +6238,39 @@ def run_selftest():
         slog(f"FAIL state roundtrip {type(e).__name__}: {e}")
         return finish(1)
 
-    # 4) 取址 + 下载探活（只读前 64KB）
+    # 4) 取址 + 下载探活（只读前 64KB）；在线源整体抽风时不阻塞自检（只记 SKIP）
     resolver = core.SongUrlResolver(logger=log)
-    try:
-        url = resolver.resolve(song["musicno"], cfg.get("resolution", "720"))
-    except core.ResolveError as e:
-        slog(f"FAIL resolve: {e}")
-        return finish(1)
     from urllib.parse import urlparse
 
     import requests as _rq
 
+    cands = [song]
     try:
-        with core.direct_session().get(url, stream=True, timeout=30) as r:
-            chunk = next(r.iter_content(65536), b"")
-            slog(f"download probe HTTP {r.status_code} len={r.headers.get('Content-Length')} got={len(chunk)} host={urlparse(url).netloc}")
-            if r.status_code != 200 or len(chunk) == 0:
-                slog("FAIL download probe")
-                return finish(1)
-    except Exception as e:
-        slog(f"FAIL download probe {type(e).__name__}: {e}")
-        return finish(1)
+        cands += db.search_songs("后来", 0, 1)
+    except Exception:
+        pass
+    url = None
+    last_resolve_err = None
+    for _cand in cands:
+        try:
+            url = resolver.resolve(_cand.get("musicno", ""), cfg.get("resolution", "720"))
+            break
+        except core.ResolveError as e:
+            last_resolve_err = e
+            slog(f"resolve probe candidate《{_cand.get('title', '')}》failed: {e}")
+    if url is None:
+        slog(f"SKIP resolve/download probe (在线源暂时不可用：{last_resolve_err})；其余自检通过")
+    else:
+        try:
+            with core.direct_session().get(url, stream=True, timeout=30) as r:
+                chunk = next(r.iter_content(65536), b"")
+                slog(f"download probe HTTP {r.status_code} len={r.headers.get('Content-Length')} got={len(chunk)} host={urlparse(url).netloc}")
+                if r.status_code != 200 or len(chunk) == 0:
+                    slog("FAIL download probe")
+                    return finish(1)
+        except Exception as e:
+            slog(f"FAIL download probe {type(e).__name__}: {e}")
+            return finish(1)
 
     # 5) mpv 初始化（无头）
     try:

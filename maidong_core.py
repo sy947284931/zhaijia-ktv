@@ -26,8 +26,8 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-# v1.6 自定义版：加 -custom 后缀，避免上游自动更新把自定义功能覆盖掉
-APP_VERSION = "1.5.7-custom"
+# v1.5.8 自定义版：带 -custom 后缀，避免上游自动更新把自定义功能覆盖掉
+APP_VERSION = "1.5.8-custom"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -59,19 +59,48 @@ FALLBACK_MAC = "ae60e9547958"
 # do.php 返回 code=-1；同后台入口 e.ac19.cn 三首实测全真歌、全量下载
 # 解密正常，升为主源；w345.my 当日实测真歌作后备；zk 留第三位
 # （恢复后自动可用，公告/demo 地址有 validate_song_url 挡着）。
+# 2026-12-27 晚源池衰竭（同步上游 v1.5.8）：e.ac19.cn 风控 403、zk 取址成功
+# 但文件 404、desktok.top 超时；源站对出口 IP 有「试用窗口」，各源时好时坏。
+# 把历史上出过真歌的源全放回池里快速轮转：w345.my 升主源，e.ac19.cn 降后备
+# （风控自愈后成功置顶机制让它自动回来），desktok.top、zk、w.w345.my、
+# mm.kk456.top 依次沉底后备（文件 404 换源不耗尝试次数，见
+# Controller._download_worker）。
+# 2027-01-01 r13：设置里新增「源站点查看 / 检测 / 自定义源池」。参考 GitHub
+# 上仍活跃维护的同协议开源分支（lazymiaomiaomiao/maidong-ktv，8 源池 +
+# 自定义源扩展）把 b.sktv.top、z.w345.my 收回池子作后备（目前多数源站都在
+# 试用窗口风控期，实际取址仍会自动轮转、成功置顶、失败沉底）。
 DEFAULT_HOSTS = [
-    "http://e.ac19.cn",
     "http://w345.my",
+    "http://e.ac19.cn",
+    "http://desktok.top",
     "http://zk.ktv1.top:6677",
+    "http://w.w345.my",
+    "http://mm.kk456.top",
+    "http://b.sktv.top",
+    "http://z.w345.my",
 ]
-RESOLVE_TIMEOUT_S = 8          # 单次请求超时（与安卓版一致）
-RESOLVE_BUDGET_S = 60          # 取址总预算，超预算停链
+# 源站备注（设置里「源站点」弹窗显示，方便辨认）
+HOST_NOTES = {
+    "http://w345.my": "主源 · 原麦动后台",
+    "http://e.ac19.cn": "备用 · 原麦动后台同入口",
+    "http://desktok.top": "备用 · 原麦动后台同入口",
+    "http://zk.ktv1.top:6677": "备用 · 电视版入口",
+    "http://w.w345.my": "备用 · 原麦动后台",
+    "http://mm.kk456.top": "后备 · 偶发公告替换流",
+    "http://b.sktv.top": "后备 · 开源分支收录",
+    "http://z.w345.my": "后备 · 开源分支收录",
+}
+# 源站点检测用的探针歌曲（曲库实测存在）：后来(HD) - 刘若英
+SOURCE_PROBE_MUSICNO = "7300616"
+RESOLVE_TIMEOUT_S = 5          # i.php 取 token 超时（v1.5.8 由 8 秒收紧，死源更快轮转）
+RESOLVE_DO_TIMEOUT_S = 12      # do.php 取址超时（源站慢时 do.php 可达十几秒，给足）
+RESOLVE_BUDGET_S = 60          # 取址总预算下限；实际预算保证轮完整个源池一遍
 
 # 「版本停用公告」文件特征（2026-12-13 实测）：无论点哪首歌都返回同一
 # 文件，大小恒为 18,248,220 字节、明文 TS。缓存清理与下载后校验都按
 # 这个精确大小识别，只删/拒这个大小，绝不误删真歌。
 ANNOUNCE_FILE_SIZE = 18248220
-ANNOUNCE_URL_HOSTS = ("wb66.cn", "ai679.cn")
+ANNOUNCE_URL_HOSTS = ("wb66.cn", "ai679.cn", "ac16.vip")
 
 # ── 心跳（MainActivity.sendDeviceHeartbeat 镜像） ────────────────
 LEGACY_PACKAGE = "com.origjoy.local.ktv"
@@ -463,6 +492,19 @@ class AnnouncementFileError(Exception):
     """下载回来的文件是源站下发的「版本停用公告」（精确大小命中），不是真歌。"""
 
 
+def is_source_dead_error(exc):
+    """下载阶段「源已死」类失败：公告文件，或文件 HTTP 403/404/410。
+
+    v1.5.8：这类失败说明刚用的源给不出真歌文件（如 zk 取址成功但文件
+    404），应立即沉底换源重试，且不消耗每首歌的尝试次数——死源不该
+    把活源的尝试机会吃掉。超时/断连等网络类失败仍计次数。
+    """
+    if isinstance(exc, AnnouncementFileError):
+        return True
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) in (403, 404, 410)
+
+
 def validate_song_url(url, musicno):
     """校验取址结果真是所点歌曲（v1.5.6 公告事故修复）。
 
@@ -470,7 +512,7 @@ def validate_song_url(url, musicno):
     无关（如 10188555.ts），且落在已知公告域名下。两条任一不合即拒绝，
     调用方继续试下一源，且不把该源提升为成功源。
     """
-    if not url or not musicno:
+    if not url or not musicno or not isinstance(url, str):
         return False
     try:
         u = urlparse(url)
@@ -518,15 +560,40 @@ def cleanup_announcement_cache(cache_dir, logger=None):
     return removed
 
 
+def normalize_source_host(text):
+    """规范化源站地址：去空白/尾部斜杠，缺协议补 http://；非法返回空串。
+
+    只保留 scheme://host[:port]，丢弃路径/查询/片段（源站接口固定在根路径）。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = "http://" + s
+    try:
+        u = urlparse(s)
+    except ValueError:
+        return ""
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https") or not u.hostname:
+        return ""
+    if any(ch.isspace() for ch in u.netloc):
+        return ""
+    port = f":{u.port}" if u.port else ""
+    return f"{scheme}://{u.hostname.lower()}{port}"
+
+
 def clean_get(url, timeout=RESOLVE_TIMEOUT_S):
     """裸 HTTP GET：只发 Host + Accept（与安卓版 rawCleanGet 一致，避开源站风控）。返回 (status, body)。"""
     u = urlparse(url)
     host = u.hostname
-    port = u.port or 80
+    https = (u.scheme or "").lower() == "https"
+    port = u.port or (443 if https else 80)
     path = u.path or "/"
     if u.query:
         path += "?" + u.query
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn_cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
     try:
         conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
         conn.putheader("Host", u.netloc)
@@ -546,13 +613,42 @@ class SongUrlResolver:
     公告域名）才算成功；公告地址按失败处理、该源沉底、继续试下一源。
     """
 
-    def __init__(self, logger=None):
+    def __init__(self, logger=None, hosts=None):
         self.logger = logger
-        self.hosts = list(DEFAULT_HOSTS)
+        self.default_hosts = list(DEFAULT_HOSTS)
+        self.hosts = self._normalize_pool(hosts) or list(DEFAULT_HOSTS)
         self.mac = device_mac()
         self.sn = DEVICE_SN
         self.last_host = ""
         self.saw_risk_403 = False
+        self.risk_hosts = set()
+        self.tried_hosts = 0
+        self.last_token_status = ""
+        self.last_url_status = ""
+
+    @staticmethod
+    def _normalize_pool(hosts):
+        out = []
+        for h in hosts or []:
+            n = normalize_source_host(h)
+            if n and n not in out:
+                out.append(n)
+        return out
+
+    def set_hosts(self, hosts):
+        """应用自定义源池（空列表恢复默认源池）；返回实际生效的列表。"""
+        pool = self._normalize_pool(hosts)
+        self.hosts = pool or list(DEFAULT_HOSTS)
+        self.last_host = ""
+        return list(self.hosts)
+
+    def reset_hosts(self):
+        self.hosts = list(DEFAULT_HOSTS)
+        self.last_host = ""
+        return list(self.hosts)
+
+    def is_custom_pool(self):
+        return list(self.hosts) != list(DEFAULT_HOSTS)
 
     def _demote(self, host):
         if host in self.hosts:
@@ -573,23 +669,31 @@ class SongUrlResolver:
         ts = int(time.time())
         params = f"appid={APP_ID}&mac={self.mac}_{self.sn}&sn={self.sn}&time={ts}&ver={VER}&vn={VN}"
         sign = md5hex(params + APP_KEY)
+        self.last_token_status = "error"
         status, body = clean_get(f"{host}/i.php?{params}&sign={sign}")
         if status == 403:
             # 单源 403 不停链（与安卓版一致：该源沉底，继续试下一源）；全源 403 才报试用窗口
             self.saw_risk_403 = True
+            self.risk_hosts.add(host)
+            self.last_token_status = "risk"
             log_line(self.logger, f"[resolve] token HTTP 403 (risk) host={host}")
             return None
         if status not in range(200, 300):
+            self.last_token_status = f"http:{status}"
             log_line(self.logger, f"[resolve] token HTTP {status} host={host}")
             return None
         try:
             j = json.loads(body)
         except ValueError:
+            self.last_token_status = "bad_json"
             return None
         if j.get("code") != 200:
+            self.last_token_status = f"code:{j.get('code')}"
             log_line(self.logger, f"[resolve] token code={j.get('code')} host={host}")
             return None
-        return j.get("token") or None
+        token = j.get("token") or None
+        self.last_token_status = "ok" if token else "no_token"
+        return token
 
     def _fetch_song_url(self, host, token, musicno, resolution):
         ts = int(time.time())
@@ -599,34 +703,63 @@ class SongUrlResolver:
             f"&musicno={musicno}&resolution={resolution}&sn={self.sn}&time={ts}&token={token}"
         )
         sign = md5hex(params + SDK_KEY)
-        status, body = clean_get(f"{host}/music/do.php?{params}&sign={sign}")
+        self.last_url_status = "error"
+        status, body = clean_get(
+            f"{host}/music/do.php?{params}&sign={sign}",
+            timeout=RESOLVE_DO_TIMEOUT_S)
         if status == 403:
             self.saw_risk_403 = True
+            self.risk_hosts.add(host)
+            self.last_url_status = "risk"
             log_line(self.logger, f"[resolve] do.php HTTP 403 (risk) host={host}")
             return None
         if status not in range(200, 300):
+            self.last_url_status = f"http:{status}"
             log_line(self.logger, f"[resolve] do.php HTTP {status} host={host}")
             return None
         try:
             j = json.loads(body)
         except ValueError:
+            self.last_url_status = "bad_json"
             return None
         if j.get("code") != 200:
+            self.last_url_status = f"code:{j.get('code')}"
             log_line(self.logger, f"[resolve] do.php code={j.get('code')} host={host}")
             return None
-        return j.get("data") or None
+        data = j.get("data")
+        # 部分源在风控/诊断状态下返回 code=200 但 data 是对象（如 desktok.top
+        # 的 {"diagnostic_only": true, ...}），不是歌曲地址，按失败处理换源。
+        if not isinstance(data, str) or not data:
+            self.last_url_status = "diagnostic" if data is not None else "empty"
+            if data is not None:
+                log_line(self.logger, f"[resolve] do.php non-url data type={type(data).__name__} host={host}")
+            return None
+        self.last_url_status = "ok"
+        return data
 
     def resolve(self, musicno, resolution="720"):
-        """返回播放/下载 URL；全部失败抛 ResolveError。总预算 RESOLVE_BUDGET_S 秒。"""
+        """返回播放/下载 URL；全部失败抛 ResolveError。
+
+        总预算至少保证轮完整个源池一遍（每源 token+do.php 两次请求、
+        每次至多 RESOLVE_TIMEOUT_S），源池变大时预算自动放大，不会
+        还没试到活源就因预算耗尽停链（v1.5.8）。
+        """
         if not musicno:
             raise ResolveError("缺少歌曲编号")
         t0 = time.time()
         last_err = "no-source"
         self.saw_risk_403 = False
+        self.risk_hosts = set()
+        self.tried_hosts = 0
+        self.last_host = ""
+        budget = max(
+            RESOLVE_BUDGET_S,
+            len(self.hosts) * (RESOLVE_TIMEOUT_S + RESOLVE_DO_TIMEOUT_S) + 15)
         for host in list(self.hosts):
-            if time.time() - t0 > RESOLVE_BUDGET_S:
+            if time.time() - t0 > budget:
                 last_err = "budget-exceeded"
                 break
+            self.tried_hosts += 1
             try:
                 token = self._fetch_token(host)
             except Exception as e:
@@ -665,9 +798,145 @@ class SongUrlResolver:
                 return url
             self._demote(host)
             last_err = "no-url"
-        if self.saw_risk_403:
+        risk_n = len(self.risk_hosts)
+        if risk_n and risk_n >= max(1, self.tried_hosts):
+            # 试过的源全部 403：才判定为访问受限
             raise ResolveError("歌曲源暂时限制了访问，请稍后再试", risk_blocked=True)
+        if risk_n or self.saw_risk_403:
+            # 只有个别源 403，其余是超时/公告：整体归为暂不可用，不误导成风控
+            raise ResolveError("歌曲源暂时不可用，请稍后重试")
         raise ResolveError("歌曲源没有响应，请检查网络后重试")
+
+
+# ────────────────────────── 源站点查看 / 检测（r13） ──────────────────────────
+
+SOURCE_STATUS_LABELS = {
+    "ok": "✓ 可用",
+    "risk": "受限 403",
+    "timeout": "超时",
+    "network": "连接失败",
+    "token_fail": "取 token 失败",
+    "no_url": "无可用地址",
+    "diagnostic": "诊断返回（非歌曲）",
+    "ad": "公告 / 替换流",
+    "file_dead": "文件失效",
+    "invalid": "地址无效",
+}
+
+
+def _probe_song_file(url, timeout=6):
+    """探测取址返回的文件是否能访问（只看状态码，不下载整首）。失败返回 None。"""
+    try:
+        u = urlparse(url)
+        https = (u.scheme or "").lower() == "https"
+        host = u.hostname
+        if not host:
+            return None
+        port = u.port or (443 if https else 80)
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout)
+        try:
+            conn.request("HEAD", path, headers={"Accept": "*/*"})
+            resp = conn.getresponse()
+            status = resp.status
+        finally:
+            conn.close()
+        if status in (405, 501):
+            conn = cls(host, port, timeout=timeout)
+            try:
+                conn.request("GET", path, headers={"Accept": "*/*"})
+                status = conn.getresponse().status
+            finally:
+                conn.close()
+        return status
+    except Exception:
+        return None
+
+
+def check_source_host(host, musicno=SOURCE_PROBE_MUSICNO, resolution="720"):
+    """检测单个源站：i.php 取 token → do.php 取址 → 校验 → 看文件状态码。
+
+    返回 dict：host / status / label / ok / latency / detail / url_host。
+    不抛异常（除极端情况外全部归类为状态），不修改任何全局/实例源池。
+    """
+    norm = normalize_source_host(host)
+    out = {
+        "host": norm or str(host or ""),
+        "raw": str(host or ""),
+        "status": "invalid",
+        "label": SOURCE_STATUS_LABELS["invalid"],
+        "ok": False,
+        "latency": 0.0,
+        "detail": "",
+        "url_host": "",
+    }
+    if not norm:
+        out["detail"] = "地址格式不对，示例：http://example.com 或 1.2.3.4:8080"
+        return out
+    r = SongUrlResolver(logger=None, hosts=[norm])
+    t0 = time.time()
+
+    def finish(status, detail=""):
+        out["status"] = status
+        out["label"] = SOURCE_STATUS_LABELS.get(status, status)
+        out["ok"] = (status == "ok")
+        out["detail"] = detail
+        out["latency"] = round(time.time() - t0, 2)
+        return out
+
+    try:
+        token = r._fetch_token(norm)
+    except Exception as e:
+        if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+            return finish("timeout", f"获取 token 超时（>{RESOLVE_TIMEOUT_S}s）")
+        return finish("network", f"连接失败：{type(e).__name__}")
+    if not token:
+        st = r.last_token_status
+        if st == "risk":
+            return finish("risk", "i.php 返回 403，源站限制了当前网络访问")
+        if st in ("bad_json", "error"):
+            return finish("no_url", "i.php 返回内容不是有效数据")
+        if st and st.startswith("http:"):
+            return finish("no_url", f"i.php 返回 HTTP {st.split(':', 1)[1]}")
+        if st and st.startswith("code:"):
+            return finish("token_fail", f"i.php 返回 code={st.split(':', 1)[1]}")
+        return finish("token_fail", "i.php 没有返回 token")
+
+    try:
+        url = r._fetch_song_url(norm, token, musicno, resolution)
+    except Exception as e:
+        if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+            return finish("timeout", f"取播放地址超时（>{RESOLVE_DO_TIMEOUT_S}s）")
+        return finish("network", f"取址连接失败：{type(e).__name__}")
+    if not url:
+        st = r.last_url_status
+        if st == "risk":
+            return finish("risk", "do.php 返回 403，源站限制了当前网络访问")
+        if st == "diagnostic":
+            return finish("diagnostic", "源站只返回诊断信息，不是歌曲地址")
+        if st and st.startswith("http:"):
+            return finish("no_url", f"do.php 返回 HTTP {st.split(':', 1)[1]}")
+        if st and st.startswith("code:"):
+            return finish("no_url", f"do.php 返回 code={st.split(':', 1)[1]}")
+        return finish("no_url", "do.php 没有返回歌曲地址")
+
+    if not isinstance(url, str) or not url:
+        return finish("no_url", "返回地址格式异常")
+    if not validate_song_url(url, musicno):
+        uh = urlparse(url).netloc
+        return finish("ad", f"返回的是公告 / 替换流（{uh}），取址层会自动拦截换源")
+    out["url_host"] = urlparse(url).netloc or ""
+    # 文件状态码：取址成功但文件 404（如 zk 的 poison 路径）也算不可用
+    fst = _probe_song_file(url)
+    if fst in (403, 404, 410):
+        return finish("file_dead", f"取址成功但文件返回 HTTP {fst}（来自 {out['url_host']}）")
+    if fst is not None and fst >= 400:
+        return finish("file_dead", f"取址成功但文件返回 HTTP {fst}（来自 {out['url_host']}）")
+    detail = f"取址成功，文件来自 {out['url_host']}" if fst else f"取址成功，文件来自 {out['url_host']}（文件头未响应）"
+    return finish("ok", detail)
 
 
 # ────────────────────────── 设备心跳 ──────────────────────────
